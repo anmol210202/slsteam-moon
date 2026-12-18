@@ -161,10 +161,13 @@ void* hkRunFrame(void* controller)
 
 bool deriveOwnershipOffset(std::size_t& offset) noexcept
 {
+	// The Dec 2026 locator anchors on the preceding slot check; the ownership
+	// read (mov edx,[r14+0x1c]) sits at +0x17 inside the signature.
+	constexpr std::size_t kOwnershipReadOffset = 0x17;
 	// Room for the x86-64 REX prefix; the i386 form is three bytes.
 	std::array<std::uint8_t, 4> instruction{};
 	if (LM_ReadMemory(
-		Patterns::SteamUI::OwnershipFlagsReference.address,
+		Patterns::SteamUI::OwnershipFlagsReference.address + kOwnershipReadOffset,
 		instruction.data(), instruction.size()) != instruction.size())
 	{
 		return false;

@@ -152,6 +152,26 @@ namespace
 		}
 	}
 
+	const char* verifyExecutableTarget(
+		const lm_module_t& module,
+		const MemHlp::CodeSegments& code,
+		std::uint64_t targetRva,
+		lm_address_t& targetOut
+	)
+	{
+		if (targetRva >= module.size
+		    || targetRva > static_cast<std::uint64_t>(LM_ADDRESS_BAD - module.base))
+			return "target RVA is outside the module";
+		const lm_address_t candidate = module.base
+			+ static_cast<lm_address_t>(targetRva);
+		const bool targetInside = candidate >= module.base && candidate < module.end;
+		const bool targetExecutable = targetInside && code.find(candidate) != nullptr;
+		if (!targetExecutable)
+			return "target RVA is not executable";
+		targetOut = candidate;
+		return nullptr;
+	}
+
 	// A cached or published entry names `targetRva` from a signature match at
 	// `matchRva`. Both must still hold in this module: the target is executable,
 	// the bytes at the match still match the compiled signature and they lead to
@@ -166,15 +186,9 @@ namespace
 		lm_address_t& targetOut
 	)
 	{
-		if (targetRva >= module.size
-		    || targetRva > static_cast<std::uint64_t>(LM_ADDRESS_BAD - module.base))
-			return "target RVA is outside the module";
-		const lm_address_t candidate = module.base
-			+ static_cast<lm_address_t>(targetRva);
-		const bool targetInside = candidate >= module.base && candidate < module.end;
-		const bool targetExecutable = targetInside && code.find(candidate) != nullptr;
-		if (!targetExecutable)
-			return "target RVA is not executable";
+		if (const char* reason = verifyExecutableTarget(module, code, targetRva, targetOut))
+			return reason;
+		const lm_address_t candidate = targetOut;
 
 		const auto signatureBytes = PatternCache::signatureSize(pattern.pattern);
 		if (!signatureBytes || matchRva >= module.size
@@ -292,8 +306,24 @@ namespace
 			             pattern.name.c_str());
 			return std::nullopt;
 		}
-		if (entry->signature != pattern.pattern ||
-			entry->followMode != followModeName(pattern.followMode))
+
+		// Published catalogs may carry a target-only locator for a function
+		// whose signature drifted: the signed model-validated entry names the
+		// exact executable target and omits match_rva. It bypasses the byte
+		// signature, so its resolver must be explicitly model-validated and the
+		// target is still checked against this module's executable segments.
+		const bool targetOnly = !entry->matchRva.has_value();
+		if (targetOnly && entry->resolver != "model-validated")
+		{
+			g_pLog->warn(
+				"Pattern catalog entry for '%s' rejected: target-only entry is not model-validated; ignoring the catalog\n",
+				pattern.name.c_str());
+			dropCatalogFor(pattern);
+			return std::nullopt;
+		}
+		if (!targetOnly &&
+			(entry->signature != pattern.pattern ||
+			 entry->followMode != followModeName(pattern.followMode)))
 		{
 			g_pLog->warn(
 				"Pattern catalog resolver mismatch for '%s'; using embedded resolver\n",
@@ -304,10 +334,16 @@ namespace
 		const lm_module_t& module = pattern.module ? *pattern.module : g_modSteamClient;
 		lm_address_t match = LM_ADDRESS_BAD;
 		lm_address_t candidate = LM_ADDRESS_BAD;
-		const char* reason = entry->matchRva
-			? verifyCachedTarget(pattern, module, code, *entry->matchRva,
-			                     entry->targetRva, match, candidate)
-			: "it names no match RVA";
+		const char* reason = nullptr;
+		if (targetOnly)
+		{
+			reason = verifyExecutableTarget(module, code, entry->targetRva, candidate);
+		}
+		else
+		{
+			reason = verifyCachedTarget(pattern, module, code, *entry->matchRva,
+			                            entry->targetRva, match, candidate);
+		}
 		if (reason != nullptr)
 		{
 			// The rest of this catalog is not trusted either. The embedded
@@ -841,10 +877,12 @@ namespace Patterns
 		// stays pinned for the same reason as on i386 (the neighbouring
 		// fields share the shape); the modrm byte is the wildcard and
 		// LibraryRemovalPolicy::deriveOwnershipOffset checks it.
+		// Dec 2026 client: FillInAppOverview keeps the log sink in r15 and
+		// anchors the ownership read at +0x17 after the preceding slot check.
 		Pattern_t OwnershipFlagsReference
 		{
 			"CSteamApp::OwnershipFlagsReference",
-			"41 8B ? 1C 48 8B BD ? ? ? ? 48 8D 35 ? ? ? ? E8",
+			"49 8B 06 48 8D 0D ? ? ? ? 48 8B 40 68 48 39 C8 0F 85 ? ? ? ? 41 8B 56 1C",
 			SigFollowMode::None,
 			&g_modSteamUI,
 			"Patterns::SteamUI::OwnershipFlagsReference"
@@ -894,9 +932,9 @@ namespace Patterns
 		Pattern_t CheckAppOwnership
 		{
 			"CUser::CheckAppOwnership",
-			"48 89 E8 31 ED",
+			"08 44 24 ? E8",
 			SigFollowMode::PrologueUpwards,
-			std::vector<int16_t> { 0xD6, 0x89, 0x49, 0x56, 0x41, 0x57, 0x41 }
+			std::vector<int16_t> { 0x55, 0x41, 0x56, 0x41, 0x57, 0x41 }
 		};
 		Pattern_t GetSubscribedApps
 		{
@@ -908,7 +946,7 @@ namespace Patterns
 		Pattern_t PostCallback
 		{
 			"CUser::PostCallback",
-			"E8 ? ? ? ? 4D 8B AE",
+			"E8 ? ? ? ? 41 39 9D ? ? ? ? 7E",
 			SigFollowMode::Relative,
 			nullptr,
 			"Patterns::CUser::PostCallback"
@@ -923,7 +961,7 @@ namespace Patterns
 		Pattern_t SpawnGameId
 		{
 			"CUser::SpawnGameId",
-			"31 C0 41 80 78",
+			"49 89 46 ? 49 89 86",
 			SigFollowMode::PrologueUpwards,
 			std::vector<int16_t> { 0xE5, 0x89, 0x48, 0x55 }
 		};
@@ -997,16 +1035,19 @@ namespace Patterns
 		// `cmp [rax+0x20],rsi` / +0x28 / +0x30. AppDataLayout decodes both
 		// displacements in place. Both sites match once on the betas; the
 		// 2026-10-21 x86-64 build allocates other registers and stays off.
+		// Both sites anchor on the SHA compare block. The skip-flag test is the
+		// instruction at +0x18 (movzx on older clients, cmp byte ...,0 on the
+		// Dec 2026 client); AppInfoState decodes it there in place.
 		Pattern_t SkipFlagReference
 		{
 			"CAppInfoCache::SkipFlagReference",
-			"0F B6 40 ? 48 83 C3 01 20 44 24 ? 39 5D ?",
+			"48 39 ? 20 75 ? 48 8B ? 08 48 39 ? 28 75 ? 8B ? 10 39 ? 30 75 ?",
 			SigFollowMode::None
 		};
 		Pattern_t ShaReference
 		{
 			"CAppInfoCache::ShaReference",
-			"48 39 70 ? 75 ? 48 8B 7A 08 48 39 78 ? 75 ? 8B 7A 10 39 78 ?",
+			"48 39 ? 20 75 ? 48 8B ? 08 48 39 ? 28 75 ? 8B ? 10 39 ? 30",
 			SigFollowMode::None
 		};
 	}
@@ -1016,9 +1057,9 @@ namespace Patterns
 		Pattern_t BuildDepotDependency
 		{
 			"CUserAppManager::BuildDepotDependency",
-			"4D 85 FF 88 44 24",
+			"08 44 24 ? 88 4C 24",
 			SigFollowMode::PrologueUpwards,
-			std::vector<int16_t> { 0xCF, 0x89, 0x4D, 0x57, 0x41 }
+			std::vector<int16_t> { 0x89, 0x49, 0x56, 0x41, 0x57, 0x41 }
 		};
 	}
 

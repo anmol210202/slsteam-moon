@@ -251,8 +251,20 @@ bool PatternCatalog::Catalog::validatePolicy(
 		{
 			return item.symbol == locator.symbol;
 		});
-		if (found == compiled.end() || found->required != locator.required ||
-			found->signature != locator.signature ||
+		if (found == compiled.end() || found->required != locator.required)
+			return false;
+		// A target-only locator must be explicitly model-validated. The
+		// catalog names the executable target directly and does not use the
+		// signature/follow metadata, so compiled signature drift does not
+		// invalidate it; the required flag and symbol still must match.
+		const bool targetOnly = !locator.matchRva.has_value();
+		if (targetOnly)
+		{
+			if (locator.resolver != "model-validated")
+				return false;
+			continue;
+		}
+		if (found->signature != locator.signature ||
 			found->followMode != locator.followMode)
 			return false;
 	}

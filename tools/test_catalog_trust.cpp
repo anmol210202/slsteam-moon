@@ -59,8 +59,13 @@ const char* followModeName(MemHlp::SigFollowMode mode)
 }
 
 // A catalog for this binary in which every steamclient locator, matched or
-// targeted, points at `anchor`.
-std::string catalogFor(const std::string& path, std::uint64_t rva)
+// targeted, points at `anchor`. When `modelValidated` is set the locators carry
+// no match RVA and name the executable target directly.
+std::string catalogFor(
+	const std::string& path,
+	std::uint64_t rva,
+	bool modelValidated = false
+)
 {
 	const auto size = std::filesystem::file_size(path);
 	std::string body = "schema = 1\nplatform = \"linux64\"\ncomponent = \"steamclient\"\n"
@@ -69,16 +74,19 @@ std::string catalogFor(const std::string& path, std::uint64_t rva)
 	                   std::to_string(size) + "\ngnu_build_id = \"" +
 	                   Utils::getBuildId(path.c_str()) + "\"\nsteam_version = 1\n"
 	                   "consumer_commit = \"" + std::string(40, 'a') + "\"\n"
-	                   "minimum_consumer_schema = 1\nrevision = 1\nsource = \"deterministic\"\n";
+	                   "minimum_consumer_schema = 1\nrevision = 1\nsource = \"" +
+	                   (modelValidated ? "model-validated" : "deterministic") + "\"\n";
 	for (const Pattern_t* pattern : Patterns::patterns())
 	{
 		// Unported locators carry no signature, so a refresh never lists them.
 		if (pattern->module == &g_modSteamUI || pattern->pattern.empty()) continue;
 		body += "\n[[locators]]\nsymbol = \"" + pattern->symbol + "\"\nname = \"" +
-		        pattern->name + "\"\ntarget_rva = " + std::to_string(rva) +
-		        "\nmatch_rva = " + std::to_string(rva) + "\nsignature = \"" +
-		        pattern->pattern + "\"\nfollow_mode = \"" + followModeName(pattern->followMode) +
-		        "\"\nresolver = \"signature\"\nrequired = " +
+		        pattern->name + "\"\ntarget_rva = " + std::to_string(rva) + "\n";
+		if (!modelValidated)
+			body += "match_rva = " + std::to_string(rva) + "\n";
+		body += "signature = \"" + pattern->pattern + "\"\nfollow_mode = \"" +
+		        followModeName(pattern->followMode) + "\"\nresolver = \"" +
+		        (modelValidated ? "model-validated" : "signature") + "\"\nrequired = " +
 		        (pattern->optional ? "false" : "true") + "\nmatch_count = 1\ntarget_count = 1\n";
 	}
 	return body;
@@ -134,6 +142,38 @@ int main()
 		++rejected;
 	CHECK(rejected == 1, "the first rejected entry drops the rest of the catalog");
 	CHECK(anchor(1) == 4, "the stand-in code still runs");
+
+	// A signed model-validated catalog may name the executable target directly
+	// without a match RVA; the runtime checks the target is executable and
+	// accepts it without requiring the old signature to match.
+	{
+		std::ifstream markFile(logPath, std::ios::ate);
+		const auto mark = markFile.tellg();
+		std::ofstream(dir / (Utils::getFileSHA256(self.c_str()) + ".toml"), std::ios::binary)
+			<< catalogFor(self, rva, true);
+		g_segmentWalks = 0;
+		(void)Patterns::init();
+		CHECK(g_segmentWalks == 1,
+		      "a model-validated catalog still reads process segments once");
+		std::ifstream logFile(logPath);
+		logFile.seekg(mark);
+		std::stringstream tail;
+		tail << logFile.rdbuf();
+		CHECK(tail.str().find("Pattern catalog entry for") == std::string::npos &&
+		      tail.str().find("changed compiled locator policy") == std::string::npos,
+		      "a model-validated target-only catalog is accepted as one transaction");
+		bool allUsed = true;
+		std::size_t listed = 0;
+		for (const Pattern_t* pattern : Patterns::patterns())
+		{
+			if (pattern->module == &g_modSteamUI || pattern->pattern.empty())
+				continue;
+			++listed;
+			allUsed = allUsed && pattern->address == named;
+		}
+		CHECK(listed != 0 && allUsed,
+		      "a model-validated target-only catalog resolves every listed locator");
+	}
 
 	if (g_failures == 0) std::printf("\nall catalog trust checks passed\n");
 	else std::printf("\n%d catalog trust check(s) FAILED\n", g_failures);

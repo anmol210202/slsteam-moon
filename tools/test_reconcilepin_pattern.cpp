@@ -95,7 +95,7 @@ int main(int argc, char** argv)
 	    "8B 57 08 48 89 B5 ? ? FF FF 64 48 8B 04 25 28 00 00 00 48 89 45 C8 31 C0 "
 	    "41 89 D4 41 83 E4 01";
 	if (source.find(kEvaluate) == std::string::npos
-	    || source.find("\"4D 85 FF 88 44 24\"") == std::string::npos)
+	    || source.find("\"08 44 24 ? 88 4C 24\"") == std::string::npos)
 	{
 		std::cerr << "a signature is not the one compiled in src/patterns.cpp\n";
 		return 1;
@@ -107,8 +107,8 @@ int main(int argc, char** argv)
 		return 1;
 	}
 	// Patterns::CUserAppManager::BuildDepotDependency (PrologueUpwards to
-	// `push r15; mov r15,r9`).
-	const auto builderSites = findMatches(image, parse("4D 85 FF 88 44 24"));
+	// the function prologue).
+	const auto builderSites = findMatches(image, parse("08 44 24 ? 88 4C 24"));
 	if (builderSites.size() != 1)
 	{
 		std::cerr << "expected one CUserAppManager::BuildDepotDependency match; found "
@@ -116,7 +116,7 @@ int main(int argc, char** argv)
 		return 1;
 	}
 	const size_t builder =
-	    findPrologueAbove(image, builderSites.front(), {0xCF, 0x89, 0x4D, 0x57, 0x41});
+	    findPrologueAbove(image, builderSites.front(), {0x89, 0x49, 0x56, 0x41, 0x57, 0x41});
 	if (builder == std::string::npos)
 	{
 		std::cerr << "no builder prologue above the match\n";

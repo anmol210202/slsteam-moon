@@ -70,6 +70,10 @@ int main()
 	constexpr std::array<std::uint8_t, 4> x64ShaInsn{0x48, 0x39, 0x70, 0x20};
 	checkLayout(derive(x64SkipInsn, x64ShaInsn), Layout{0x14, 0x20},
 	             "x86-64 sites derive the live layout");
+	// Dec 2026 client: `cmp byte [rax+0x14],0` for the skip flag.
+	constexpr std::array<std::uint8_t, 4> x64CmpByteSkipInsn{0x80, 0x78, 0x14, 0x00};
+	checkLayout(derive(x64CmpByteSkipInsn, x64ShaInsn), Layout{0x14, 0x20},
+	             "Dec 2026 x86-64 cmp-byte skip site derives the live layout");
 	constexpr std::array<std::uint8_t, 3> x64ShaNoRexW{0x39, 0x70, 0x20};
 	check(!derive(x64SkipInsn, x64ShaNoRexW),
 	      "a 32-bit compare is not taken for the SHA site");

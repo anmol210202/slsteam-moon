@@ -124,6 +124,15 @@ namespace
 		return body;
 	}
 
+	std::string modelValidatedToml()
+	{
+		auto body = validToml();
+		replaceOnce(body, "source = \"deterministic\"", "source = \"model-validated\"");
+		replaceOnce(body, "match_rva = 4656\n", "");
+		replaceOnce(body, "resolver = \"signature\"", "resolver = \"model-validated\"");
+		return body;
+	}
+
 	void expectRejected(std::string body, std::string_view label)
 	{
 		std::string error;
@@ -192,6 +201,56 @@ int main()
 		};
 		expect(!parsed->validatePolicy(requiredAbsent),
 		       "an absent required locator rejects the catalog");
+	}
+
+	{
+		auto parsedModel = PatternCatalog::parseCanonical(
+			modelValidatedToml(), expected, &error);
+		expect(parsedModel.has_value(),
+		       "model-validated target-only locator parses without match_rva");
+		if (parsedModel)
+		{
+			const auto* root = parsedModel->entry("Patterns::Root");
+			expect(root != nullptr && !root->matchRva.has_value() &&
+			       root->resolver == "model-validated",
+			       "target-only locator keeps its model-validated resolver");
+			const PatternCatalog::CompiledLocator matching[] =
+			{
+				{"Patterns::Root", true, "55 89 E5", "None"},
+			};
+			expect(parsedModel->validatePolicy(matching),
+			       "target-only locator keeps the compiled symbol/required policy");
+			const PatternCatalog::CompiledLocator driftedCompiled[] =
+			{
+				{"Patterns::Root", true, "55 8B EC", "Relative"},
+			};
+			expect(parsedModel->validatePolicy(driftedCompiled),
+			       "target-only locator tolerates compiled signature/follow drift");
+			const PatternCatalog::CompiledLocator weakened[] =
+			{
+				{"Patterns::Root", false, "55 89 E5", "None"},
+			};
+			expect(!parsedModel->validatePolicy(weakened),
+			       "target-only locator cannot weaken compiled optionality");
+		}
+		auto targetOnlySignature = modelValidatedToml();
+		replaceOnce(targetOnlySignature, "resolver = \"model-validated\"",
+			"resolver = \"signature\"");
+		auto parsedInvalid = PatternCatalog::parseCanonical(
+			targetOnlySignature, expected, &error);
+		if (parsedInvalid)
+		{
+			const PatternCatalog::CompiledLocator policy[] =
+			{
+				{"Patterns::Root", true, "55 89 E5", "None"},
+			};
+			expect(!parsedInvalid->validatePolicy(policy),
+			       "target-only locator must be explicitly model-validated");
+		}
+		else
+		{
+			expect(false, "target-only invalid resolver fixture parses");
+		}
 	}
 
 	{

@@ -34,6 +34,9 @@ constexpr std::size_t kJumpBytes = 5; // jmp rel32
 constexpr std::size_t kTrampolineBytes = kDetourBytes * 2;
 // The two layout sites are read with room for a REX prefix and a disp32.
 constexpr std::size_t kLayoutSiteBytes = 8;
+// The Dec 2026 SkipFlagReference locator anchors on the SHA compare block;
+// the skip-flag test instruction follows it at this offset.
+constexpr std::size_t kSkipInstructionOffset = 0x18;
 constexpr unsigned int kMemoryRetryCount = 3;
 
 std::atomic<Store*> g_store{nullptr};
@@ -464,7 +467,7 @@ bool installLocked(Store& store)
 	const Pattern_t& skipPattern = Patterns::CAppInfoCache::SkipFlagReference;
 	const Pattern_t& shaPattern = Patterns::CAppInfoCache::ShaReference;
 	if (!validPattern(functionPattern, kDetourBytes) ||
-		!validPattern(skipPattern, kLayoutSiteBytes) ||
+		!validPattern(skipPattern, kSkipInstructionOffset + kLayoutSiteBytes) ||
 		!validPattern(shaPattern, kLayoutSiteBytes))
 	{
 		discardBeforePatchLocked();
@@ -475,7 +478,8 @@ bool installLocked(Store& store)
 	std::array<std::uint8_t, kLayoutSiteBytes> shaInstruction{};
 	std::array<std::uint8_t, kDetourBytes> original{};
 	lm_prot_t baselineProtection = LM_PROT_NONE;
-	if (!readExact(skipPattern.address, skipInstruction.data(), skipInstruction.size()) ||
+	if (!readExact(skipPattern.address + kSkipInstructionOffset,
+		skipInstruction.data(), skipInstruction.size()) ||
 		!readExact(shaPattern.address, shaInstruction.data(), shaInstruction.size()) ||
 		!readExact(functionPattern.address, original.data(), original.size()) ||
 		!validateMovablePrologue(functionPattern.address, original) ||
