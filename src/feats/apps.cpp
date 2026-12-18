@@ -190,32 +190,12 @@ namespace
 		}
 		return anyInstalledPinMatched;
 	}
-
-	bool stripInstallEligible(uint32_t appId)
-	{
-		const bool appManagerResolved = g_pClientAppManager != nullptr;
-		bool fullyInstalled = false;
-		if (appManagerResolved)
-		{
-			fullyInstalled = (g_pClientAppManager->getAppInstallState(appId) &
-			                  k_EAppStateFullyInstalled) != 0;
-		}
-		// Hide only apps this process spliced into appinfo.vdf: we have an entry
-		// to protect from a denied refresh and to answer metadata requests with.
-		const bool locallyAuthoritative = AppInfoVdf::hasSplicedEntry(appId);
-		return SynthMark::installStateAllowsStrip(
-		    locallyAuthoritative,
-		    g_config.isAddedAppId(appId), appManagerResolved, fullyInstalled);
-	}
-
-	bool permitSynthStrip(uint32_t appId)
-	{
-		return stripInstallEligible(appId);
-	}
 }
 
 bool Apps::applistRequested;
 MTVariable<std::unordered_set<AppId_t>> Apps::privateApps;
+std::mutex Apps::pendingLicenseChangesMutex;
+std::unordered_set<uint32_t> Apps::pendingLicenseChanges;
 
 bool Apps::unlockApp(uint32_t appId, AppOwnershipInfo_t* info, const CSteamId& ownerId)
 {
@@ -370,28 +350,21 @@ bool Apps::checkAppOwnership(uint32_t appId, AppOwnershipInfo_t* pInfo)
 
 void Apps::getAppStateInfo(uint32_t appId, AppStateInfo_t* info)
 {
-	// Games read their borrowed state here (upstream 5882bed); the Steam
-	// client's own calls (app id 0) keep the real answer.
-	if (!info)
+	if (!info || !g_currentSteamId.isSet())
 	{
 		return;
 	}
 
-	if (g_config.shouldExcludeAppId(appId))
-	{
-		return;
-	}
-
-	if (!g_pClientUtils || !g_pClientUtils->getAppId())
-	{
-		return;
-	}
-
+	// Spoof ownership so SteamUI shows the app as owned/purchased rather than
+	// borrowed or not-owned. Mirroring AceSLS: set the owner account to the
+	// local user and clear the Borrowed flag (and any other non-owned flags)
+	// so the library tab renders the game normally.
 	info->ownerAccountId = g_currentSteamId.accountId();
 	info->realOwner = 0;
-	info->ownershipFlags = static_cast<EAppOwnershipFlags>(info->ownershipFlags & ~k_EAppOwnershipFlagsBorrowed);
+	info->ownershipFlags = static_cast<EAppOwnershipFlags>(
+	    info->ownershipFlags & ~k_EAppOwnershipFlagsBorrowed);
 
-	g_pLog->infoOnce("Spoof ownership from %u\n", appId);
+	g_pLog->infoOnce("Spoofed ownership state for app %u\n", appId);
 }
 
 std::string Apps::makeLegacyCDKey(uint32_t accountId, uint32_t appId)
@@ -715,36 +688,15 @@ void Apps::sendPICSInfoRequest(CNetPacket* pkt)
 	const auto tokens = g_config.appTokens.get();
 	auto msg = pkt->deserializeBody<CMsgClientPICSProductInfoRequest>();
 
-	// Strip locally authoritative AddedApps from Steam's outgoing product-info
-	// request. Their account access token may be denied even when our anonymous
-	// CM fetch returned complete metadata; the resulting empty refresh clobbers
-	// the startup splice. Protection is gated off after full installation and
-	// deliberately has no time/count limit.
-	{
-		std::vector<uint32_t> requested;
-		requested.reserve(static_cast<size_t>(msg.apps_size()));
-		for (int i = 0; i < msg.apps_size(); ++i)
-			requested.push_back(msg.apps(i).appid());
-
-		const auto strip = SynthMark::stripIndices(
-		    requested, [](uint32_t appId) { return permitSynthStrip(appId); });
-
-		std::vector<uint32_t> hidden;
-		hidden.reserve(strip.size());
-		for (int idx : strip) // descending, safe for in-place delete
-		{
-			g_pLog->debugOnce("PICS-request: stripping locally authoritative app %u\n",
-			                  msg.apps(idx).appid());
-			hidden.push_back(msg.apps(idx).appid());
-			msg.mutable_apps()->DeleteSubrange(idx, 1);
-		}
-		// Steam asks for an app's metadata until it gets an answer, so the
-		// answer to this request also carries the hidden apps' metadata.
-		CMsgProtoBufHeader header;
-		if (!hidden.empty() && msg.meta_data_only() &&
-		    pkt->deserializeHeader(header) && header.has_jobid_source())
-			PICS::noteHiddenApps(header.jobid_source(), std::move(hidden));
-	}
+	// Added apps are NOT stripped from Steam's outgoing product-info request.
+	// Stripping used to keep a token-denied empty refresh from overwriting the
+	// appinfo we spliced at startup, but it also starves Steam's UpdatesJob:
+	// the server answers with zero apps and zero unknown appids, so Steam
+	// re-requests the same ids forever ("apps still needs updates, run again")
+	// and an install never reaches content_log because planning waits for that
+	// refresh.  The response side now replaces a token-denied entry with the
+	// validated local pair (PICS::serveLocallyAuthoritativeApps), which keeps
+	// the splice intact AND completes Steam's refresh.
 
 	// We intentionally do NOT add AdditionalApps to Steam's outgoing PICS
 	// product-info requests.  This mirrors the upstream LumaCore design:
@@ -793,6 +745,95 @@ void Apps::sendMsg(CNetPacket *pkt)
 		default:
 			break;
 	}
+}
+
+void Apps::postAppLicensesChanged(const std::unordered_set<uint32_t>& apps)
+{
+	if (apps.empty())
+	{
+		return;
+	}
+
+	CUser* user = g_pSteamEngine ? g_pSteamEngine->getUser(0) : nullptr;
+	if (!user)
+	{
+		return;
+	}
+
+	AppLicensesChanged_t cb {};
+	constexpr uint32_t maxPer = AppLicensesChanged_t::MAX_APPS_PER_CALLBACK;
+	const uint32_t totalApps = static_cast<uint32_t>(apps.size());
+	const uint32_t totalPackets = (totalApps + maxPer - 1) / maxPer;
+
+	uint32_t idx = 0;
+	uint32_t packet = 0;
+	for (const auto appId : apps)
+	{
+		cb.apps[idx] = appId;
+		cb.count = static_cast<int>(idx + 1);
+		cb.appsAdded |= (1ull << idx);
+		cb.remainingPackets = static_cast<int>(totalPackets);
+
+		++idx;
+
+		if (idx >= maxPer || packet + 1 >= totalApps)
+		{
+			user->postCallback(ECallbackType::AppLicensesChanged_t, &cb, sizeof(cb));
+			cb = AppLicensesChanged_t{};
+			idx = 0;
+		}
+		++packet;
+	}
+}
+
+void Apps::runIPCFrame()
+{
+	const auto removedApps = g_config.removedApps.get();
+
+	if (!removedApps.empty())
+	{
+		postAppLicensesChanged(removedApps);
+		g_config.removedApps = std::unordered_set<uint32_t>{};
+	}
+
+	const auto added = g_config.newApps.get();
+	if (added.empty())
+	{
+		return;
+	}
+
+	if (!g_pClientApps)
+	{
+		return;
+	}
+
+	const std::lock_guard<std::mutex> pendingLicensesLock(pendingLicenseChangesMutex);
+
+	// Max batch of 15, otherwise not all apps will get a response which
+	// means they won't get added.
+	constexpr uint32_t MAX_APPS_PER_REQUEST = 15;
+	std::vector<uint32_t> batch;
+	batch.reserve(MAX_APPS_PER_REQUEST);
+
+	for (const auto appId : added)
+	{
+		batch.push_back(appId);
+
+		if (batch.size() >= MAX_APPS_PER_REQUEST)
+		{
+			g_pClientApps->requestAppInfoUpdate(batch);
+			batch.clear();
+		}
+
+		pendingLicenseChanges.emplace(appId);
+	}
+
+	if (!batch.empty())
+	{
+		g_pClientApps->requestAppInfoUpdate(batch);
+	}
+
+	g_config.newApps = std::unordered_set<uint32_t>{};
 }
 
 void Apps::setConfigStoreString(const char* key, const char* value)

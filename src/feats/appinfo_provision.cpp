@@ -570,7 +570,9 @@ namespace
 const std::string& getCacheDir();
 bool readValidatedCacheBufferLocked(uint32_t appId, std::string& wireOut,
                                     std::string& diag,
-                                    bool* requiresProton = nullptr);
+                                    bool* requiresProton = nullptr,
+                                    uint32_t* changeNumberOut = nullptr,
+                                    std::string* shaOut = nullptr);
 
 struct ProvisionPassContext
 {
@@ -1331,7 +1333,9 @@ bool cacheMetadataMarkerAllowsRead(
 }
 
 bool readValidatedCacheBufferLocked(uint32_t appId, std::string& wireOut,
-                                    std::string& diag, bool* requiresProton)
+                                    std::string& diag, bool* requiresProton,
+                                    uint32_t* changeNumberOut,
+                                    std::string* shaOut)
 {
 	try
 	{
@@ -1378,6 +1382,8 @@ bool readValidatedCacheBufferLocked(uint32_t appId, std::string& wireOut,
 			if (found != nullptr && found->valid)
 			{
 				if (requiresProton) *requiresProton = cachedWireRequiresProton(wire);
+				if (changeNumberOut) *changeNumberOut = metadata.changeNumber;
+				if (shaOut) *shaOut = declaredSha;
 				wireOut = std::move(wire);
 				return true;
 			}
@@ -1411,6 +1417,8 @@ bool readValidatedCacheBufferLocked(uint32_t appId, std::string& wireOut,
 			g_cacheValidationMemo.set(identity, CacheValidationResult{true, {}});
 		}
 		if (requiresProton) *requiresProton = requiresProtonFromBody(appNode);
+		if (changeNumberOut) *changeNumberOut = metadata.changeNumber;
+		if (shaOut) *shaOut = declaredSha;
 		wireOut = std::move(wire);
 		return true;
 	}
@@ -1910,6 +1918,16 @@ bool readValidatedCacheBuffer(uint32_t appId, std::string& buffer)
 	if (cacheLockHeldElsewhere(cacheLock)) return false;
 	std::string diag;
 	return readValidatedCacheBufferLocked(appId, buffer, diag);
+}
+
+bool readValidatedCachePair(uint32_t appId, std::string& buffer,
+                            uint32_t& changeNumber, std::string& sha)
+{
+	ProcessLock::FileLock cacheLock(cacheLockPath(), false);
+	if (cacheLockHeldElsewhere(cacheLock)) return false;
+	std::string diag;
+	return readValidatedCacheBufferLocked(appId, buffer, diag, nullptr,
+	                                      &changeNumber, &sha);
 }
 
 uint32_t provisionedDlcAppIdForDepot(uint32_t baseAppId, uint32_t depotId)

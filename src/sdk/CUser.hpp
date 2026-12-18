@@ -12,6 +12,7 @@ class IClientUser;
 enum class ECallbackType : uint32_t
 {
 	LicensesUpdate_t = 0x7d,
+	AppLicensesChanged_t = 0x7e,
 	LegacyCDKeyReceived_t = 0xf906e,
 	AppOwnershipTicketReceived_t = 0xf907c
 };
@@ -20,6 +21,17 @@ SDK_Struct AppOwnershipTicketReceived_t
 {
 	EResult result;
 	uint32_t appId;
+};
+
+// Posted by Apps::runIPCFrame for apps added to AdditionalApps so Steam's
+// ownership/library layer re-scans them and shows them as purchased.
+SDK_Struct AppLicensesChanged_t
+{
+	static constexpr uint32_t MAX_APPS_PER_CALLBACK = 16;
+	uint32_t apps[MAX_APPS_PER_CALLBACK];
+	int count;
+	uint64_t appsAdded;
+	int remainingPackets;
 };
 
 SDK_Struct LegacyCDKeyRegistered_t

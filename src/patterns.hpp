@@ -16,8 +16,11 @@ public:
 	// display names are not sufficient because a few legacy entries deliberately
 	// use the name of the Steam function they locate instead of their C++ symbol.
 	const std::string symbol;
-	const std::string pattern;
-	const MemHlp::SigFollowMode followMode;
+	// Not const: the x86_64 StringXref/vtable locator setup clears the byte
+	// signature of entries resolved from RTTI or string references.
+	std::string pattern;
+	// Not const: the same setup selects the locator's follow mode.
+	MemHlp::SigFollowMode followMode;
 	std::vector<int16_t> prologue;
 
 	// When true, a failure to resolve this pattern does NOT make
@@ -26,6 +29,15 @@ public:
 	// feature where "not found" must degrade to a safe no-op rather
 	// than disabling SLSsteam entirely.
 	bool optional = false;
+
+	// x86_64 only: set when the locator is a vtable slot found through RTTI
+	// instead of a byte signature (see rtti_vtable.hpp).
+	std::string rttiClass;
+	std::string rttiBase;
+	int vtableSlot = -1;
+	// x86_64 only: the strings a StringXref locator's function must load.
+	std::vector<std::string> xrefStrings;
+	bool preferMostCalled = false;
 
 	lm_address_t address = LM_ADDRESS_BAD;
 	// The raw signature match is kept separately from the followed target so a

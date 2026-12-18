@@ -1,7 +1,7 @@
-// The request hook hides the apps whose appinfo comes from a local pair from
-// Steam's product-info requests. A metadata request is then answered for them
-// from the pair (the change number and SHA-1 Steam already holds), so Steam
-// stops asking again.
+// Product-info responses for added apps are answered from the validated local
+// cache pair, while Steam's outgoing request keeps those apps (stripping them
+// starved the UpdatesJob). Covers metadata-only and full-data serving,
+// unknown_appids conversion, changed pairs, missing pairs and runtime splices.
 // Build: make test-pics-answer (links the whole object set).
 #include "../src/config.hpp"
 #include "../src/feats/appinfo_provision.hpp"
@@ -19,14 +19,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
-#include <sys/file.h>
-#include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 static int g_failures = 0;
 #define CHECK(cond, msg)                                               \
@@ -40,6 +38,8 @@ namespace
 
 constexpr uint32_t kApp = 42;
 constexpr uint32_t kOther = 50;
+constexpr uint32_t kNoPair = 45;
+constexpr uint32_t kRuntime = 46;
 
 // A packet as Steam's send and receive hooks see it.
 template <typename Message>
@@ -63,32 +63,27 @@ void fill(CNetPacket& packet, uint32_t eMsg, const CMsgProtoBufHeader& header,
 	CNetPacket::detectLayout(&packet);
 }
 
-// Steam asks for the metadata of 42 (local pair) and 50 in job `job`; the
-// CM answers job `answeredJob` for 50 only. Returns what Steam receives.
-CMsgClientPICSProductInfoResponse exchange(uint64_t job, uint64_t answeredJob,
-                                           bool metadataOnly,
-                                           CMsgClientPICSProductInfoRequest* sent)
+CMsgClientPICSProductInfoRequest sendRequest(
+	uint64_t job, bool metadataOnly, const std::vector<uint32_t>& appIds)
 {
 	CMsgProtoBufHeader requestHeader;
 	requestHeader.set_jobid_source(job);
 	CMsgClientPICSProductInfoRequest request;
-	request.add_apps()->set_appid(kApp);
-	request.add_apps()->set_appid(kOther);
+	for (const uint32_t appId : appIds) request.add_apps()->set_appid(appId);
 	request.set_meta_data_only(metadataOnly);
 	CNetPacket out{};
 	fill(out, k_EMsgClientPICSProductInfoRequest, requestHeader, request);
 	Apps::sendMsg(&out);
-	if (sent) *sent = out.deserializeBody<CMsgClientPICSProductInfoRequest>();
+	auto sent = out.deserializeBody<CMsgClientPICSProductInfoRequest>();
 	out.free();
+	return sent;
+}
 
+CMsgClientPICSProductInfoResponse dispatchResponse(
+	uint64_t jobId, const CMsgClientPICSProductInfoResponse& response)
+{
 	CMsgProtoBufHeader responseHeader;
-	responseHeader.set_jobid_target(answeredJob);
-	CMsgClientPICSProductInfoResponse response;
-	response.set_meta_data_only(metadataOnly);
-	auto* other = response.add_apps();
-	other->set_appid(kOther);
-	other->set_change_number(3);
-	other->set_sha(std::string(20, 'b'));
+	responseHeader.set_jobid_target(jobId);
 	CNetPacket in{};
 	fill(in, k_EMsgClientPICSProductInfoResponse, responseHeader, response);
 	CmRecv::dispatchNetPacket(&in);
@@ -119,11 +114,15 @@ int main()
 	Steam::Plat_Alloc = [](int size) -> void* { return std::malloc(static_cast<std::size_t>(size)); };
 	Steam::Plat_Free = [](void* memory) { std::free(memory); };
 
-	// App 42's pair, spliced into appinfo.vdf as at boot: Steam holds change
-	// 7 and this SHA-1.
 	const std::string cache = std::string(home) + "/SLSsteam/cache";
 	std::filesystem::create_directories(cache);
-	const auto pairForApp = [&](uint32_t appId, const char* gid, uint32_t change)
+	struct Pair
+	{
+		std::string sha;
+		std::string wire;
+	};
+	// Writes a validated bin/yaml pair for appId and returns its SHA-1 and wire.
+	const auto pairForApp = [&](uint32_t appId, const char* gid, uint32_t change) -> Pair
 	{
 		const std::string idStr = std::to_string(appId);
 		const std::string depotStr = std::to_string(appId + 1);
@@ -144,17 +143,14 @@ int main()
 			<< "\nnormalized: true\nsynthetic: false\n";
 		std::filesystem::rename(cache + "/picsbuffer_" + idStr + ".yaml.tmp",
 		                        cache + "/picsbuffer_" + idStr + ".yaml");
-		return shaBytes;
+		return {shaBytes, wire};
 	};
-	const auto pairFor = [&](const char* gid, uint32_t change)
-	{
-		return pairForApp(kApp, gid, change);
-	};
-	const std::string shaBytes = pairFor("1234567890", 7);
+
+	const Pair pair7 = pairForApp(kApp, "1234567890", 7);
 	g_config.addedAppIds.set({kApp});
 	g_config.managedAppIds.set({kApp});
+	const std::string appinfo = std::string(home) + "/appinfo.vdf";
 	{
-		const std::string appinfo = std::string(home) + "/appinfo.vdf";
 		std::ofstream out(appinfo, std::ios::binary);
 		const uint32_t magic = 0x07564429u, universe = 1, footer = 0, strings = 0;
 		const int64_t tableOffset = 20;
@@ -166,149 +162,131 @@ int main()
 		out.close();
 		CHECK(AppInfoVdf::injectAllCached(appinfo) == 1, "the boot splice gives Steam app 42");
 	}
-	// A later refresh rewrites the pair; it is not published live, so Steam
-	// still holds change 7.
-	pairFor("1234567891", 8);
+	// A later refresh rewrites the pair; serving must use this changed pair.
+	const Pair pair8 = pairForApp(kApp, "1234567891", 8);
 	CHECK(AppInfoProvision::probeCache(kApp, AppInfoProvision::CacheProbeMode::BlockingValidate)
 	          .readiness != AppInfoProvision::CacheReadiness::Invalid,
 	      "app 42's rewritten pair is valid");
 
-	CMsgClientPICSProductInfoRequest sent;
-	const auto answered = exchange(77, 77, true, &sent);
-	CHECK(sent.apps_size() == 1 && sent.apps(0).appid() == kOther,
-	      "the metadata request goes out without the app that has a local pair");
-	const auto* entry = entryFor(answered, kApp);
-	CHECK(entry && entry->change_number() == 7 && entry->sha() == shaBytes &&
-	      entry->buffer().empty() && entryFor(answered, kOther),
-	      "Steam receives the metadata it holds for app 42 with the CM's answer");
-
-	// A runtime splice of the new pair counts once Steam reloaded the file.
+	// Added apps stay in Steam's outgoing product-info requests.
 	{
-		const std::string appinfo = std::string(home) + "/appinfo.vdf";
-		const bool spliced = AppInfoVdf::injectCachedApps(appinfo, {kApp}) == 1;
-		const auto first = exchange(81, 81, true, nullptr);
-		const auto* before = entryFor(first, kApp);
-		const bool unchanged = before && before->change_number() == 7;
-		AppInfoVdf::commitLiveEntries({kApp});
-		const auto second = exchange(82, 82, true, nullptr);
-		const auto* after = entryFor(second, kApp);
-		CHECK(spliced && unchanged && after && after->change_number() == 8,
-		      "a runtime splice changes the answer only after Steam reloaded it");
+		const auto sent = sendRequest(77, true, {kApp, kOther});
+		CHECK(sent.apps_size() == 2 && sent.apps(0).appid() == kApp &&
+		          sent.apps(1).appid() == kOther,
+		      "the request keeps the app that has a local pair");
+		const auto fullSent = sendRequest(78, false, {kApp, kOther});
+		CHECK(fullSent.apps_size() == 2 && fullSent.apps(0).appid() == kApp &&
+		          fullSent.apps(1).appid() == kOther,
+		      "full-data requests keep the app too");
 	}
 
-	CHECK(!entryFor(exchange(78, 79, true, nullptr), kApp),
-	      "an answer to another job gets nothing added");
-	CHECK(!entryFor(exchange(80, 80, false, nullptr), kApp),
-	      "a request for full data is not answered from the pair");
-
-	// R3-P-1(a): When another login instance holds the appinfo.vdf lock briefly,
-	// the surviving process waits for it and records the spliced entries instead
-	// of leaving hidden apps unanswered.
+	// Metadata-only answer with an empty row is filled from the changed pair.
 	{
-		const std::string lockPath = std::string(home) + "/appinfo.vdf.slssteam.lock";
-		int readyPipe[2]{};
-		if (pipe(readyPipe) != 0) return 2;
-		std::fflush(stdout);
-		const pid_t holder = fork();
-		if (holder == 0)
-		{
-			close(readyPipe[0]);
-			const int fd = open(lockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-			if (fd < 0 || flock(fd, LOCK_EX) != 0) std::_Exit(2);
-			(void)!write(readyPipe[1], "1", 1);
-			close(readyPipe[1]);
-			usleep(200 * 1000);
-			std::_Exit(0);
-		}
-		close(readyPipe[1]);
-		char ready = 0;
-		(void)!read(readyPipe[0], &ready, 1);
-		close(readyPipe[0]);
-
-		const pid_t survivor = fork();
-		if (survivor == 0)
-		{
-			const std::string sha43Bytes = pairForApp(43, "2234567890", 11);
-			g_config.addedAppIds.set({kApp, 43});
-			g_config.managedAppIds.set({kApp, 43});
-			const int n = AppInfoVdf::injectAllCached(std::string(home) + "/appinfo.vdf");
-
-			CMsgProtoBufHeader reqHdr;
-			reqHdr.set_jobid_source(91);
-			CMsgClientPICSProductInfoRequest req;
-			req.add_apps()->set_appid(43);
-			req.add_apps()->set_appid(kOther);
-			req.set_meta_data_only(true);
-			CNetPacket outPkt{};
-			fill(outPkt, k_EMsgClientPICSProductInfoRequest, reqHdr, req);
-			Apps::sendMsg(&outPkt);
-			const auto sentReq = outPkt.deserializeBody<CMsgClientPICSProductInfoRequest>();
-			outPkt.free();
-
-			CMsgProtoBufHeader respHdr;
-			respHdr.set_jobid_target(91);
-			CMsgClientPICSProductInfoResponse resp;
-			resp.set_meta_data_only(true);
-			resp.add_apps()->set_appid(kOther);
-			CNetPacket inPkt{};
-			fill(inPkt, k_EMsgClientPICSProductInfoResponse, respHdr, resp);
-			CmRecv::dispatchNetPacket(&inPkt);
-			const auto got = inPkt.deserializeBody<CMsgClientPICSProductInfoResponse>();
-			inPkt.free();
-			const auto* e43 = entryFor(got, 43);
-			const bool ok = n == 2 && sentReq.apps_size() == 1 &&
-			                sentReq.apps(0).appid() == kOther &&
-			                e43 && e43->change_number() == 11 && e43->sha() == sha43Bytes;
-			std::_Exit(ok ? 0 : 1);
-		}
-		int holderStatus = 0, survivorStatus = 0;
-		waitpid(holder, &holderStatus, 0);
-		waitpid(survivor, &survivorStatus, 0);
-		std::filesystem::remove(cache + "/picsbuffer_43.bin");
-		std::filesystem::remove(cache + "/picsbuffer_43.yaml");
-		CHECK(WIFEXITED(survivorStatus) && WEXITSTATUS(survivorStatus) == 0,
-		      "the boot splice waits for a competing writer and answers the spliced app");
+		CMsgClientPICSProductInfoResponse response;
+		response.set_meta_data_only(true);
+		response.add_apps()->set_appid(kApp);
+		auto* other = response.add_apps();
+		other->set_appid(kOther);
+		other->set_change_number(3);
+		other->set_sha(std::string(20, 'b'));
+		const auto answered = dispatchResponse(77, response);
+		const auto* entry = entryFor(answered, kApp);
+		CHECK(entry && entry->change_number() == 8 && entry->sha() == pair8.sha &&
+		          entry->buffer().empty() && !entry->missing_token() &&
+		          !entry->only_public(),
+		      "a metadata answer is served the validated pair's change and SHA");
+		CHECK(entry && entry->sha() != pair7.sha,
+		      "the served metadata follows the changed pair, not a stale entry");
+		const auto* untouched = entryFor(answered, kOther);
+		CHECK(untouched && untouched->change_number() == 3 &&
+		          untouched->sha() == std::string(20, 'b'),
+		      "other rows in the answer are left intact");
 	}
 
-	// R3-P-1(b): A pair written after the boot splice (such as a startup repair)
-	// that this process never spliced into appinfo.vdf is not hidden unanswered.
+	// Full-data answer gets both the pair's buffer and its metadata.
 	{
-		constexpr uint32_t kUnspliced = 44;
-		pairForApp(kUnspliced, "3234567890", 9);
-		g_config.addedAppIds.set({kApp, kUnspliced});
-		g_config.managedAppIds.set({kApp, kUnspliced});
+		CMsgClientPICSProductInfoResponse response;
+		response.set_meta_data_only(false);
+		response.add_apps()->set_appid(kApp);
+		response.add_apps()->set_appid(kOther);
+		const auto answered = dispatchResponse(79, response);
+		const auto* entry = entryFor(answered, kApp);
+		CHECK(entry && entry->change_number() == 8 && entry->sha() == pair8.sha &&
+		          entry->buffer() == pair8.wire,
+		      "a full-data answer is served the pair's buffer, change and SHA");
+	}
 
-		CMsgProtoBufHeader reqHdr;
-		reqHdr.set_jobid_source(92);
-		CMsgClientPICSProductInfoRequest req;
-		req.add_apps()->set_appid(kUnspliced);
-		req.add_apps()->set_appid(kOther);
-		req.set_meta_data_only(true);
-		CNetPacket outPkt{};
-		fill(outPkt, k_EMsgClientPICSProductInfoRequest, reqHdr, req);
-		Apps::sendMsg(&outPkt);
-		const auto sentReq = outPkt.deserializeBody<CMsgClientPICSProductInfoRequest>();
-		outPkt.free();
-		bool keptUnspliced = false;
-		for (const auto& a : sentReq.apps())
-			if (a.appid() == kUnspliced) keptUnspliced = true;
-		CHECK(keptUnspliced,
-		      "an app whose pair was never spliced in this process stays in Steam's request");
+	// unknown_appids entries we hold locally become normal app rows; other
+	// unknown apps and added apps without a valid local pair stay unknown.
+	{
+		g_config.addedAppIds.set({kApp, kNoPair});
+		g_config.managedAppIds.set({kApp, kNoPair});
+		CMsgClientPICSProductInfoResponse response;
+		response.set_meta_data_only(true);
+		response.add_unknown_appids(kApp);
+		response.add_unknown_appids(kOther);
+		response.add_unknown_appids(kNoPair);
+		const auto answered = dispatchResponse(80, response);
+		const auto* entry = entryFor(answered, kApp);
+		CHECK(entry && entry->change_number() == 8 && entry->sha() == pair8.sha &&
+		          entry->buffer().empty(),
+		      "an unknown added app is converted and served in metadata mode");
+		CHECK(entryFor(answered, kNoPair) == nullptr &&
+		          entryFor(answered, kOther) == nullptr,
+		      "unheld unknown apps are not invented as app rows");
+		bool keptOther = false, keptNoPair = false, keptApp = false;
+		for (int i = 0; i < answered.unknown_appids_size(); ++i)
+		{
+			const uint32_t id = answered.unknown_appids(i);
+			if (id == kOther) keptOther = true;
+			if (id == kNoPair) keptNoPair = true;
+			if (id == kApp) keptApp = true;
+		}
+		CHECK(keptOther && keptNoPair && !keptApp,
+		      "only the served app leaves unknown_appids");
+		g_config.addedAppIds.set({kApp});
+		g_config.managedAppIds.set({kApp});
+	}
 
-		// A staged runtime splice answers until committed, and un-hides when dropped.
-		const std::string appinfo = std::string(home) + "/appinfo.vdf";
-		const bool staged44 = AppInfoVdf::injectCachedApps(appinfo, {kUnspliced}) == 1;
-		AppInfoVdf::dropStagedEntries({kUnspliced});
-		CNetPacket afterDrop{};
-		fill(afterDrop, k_EMsgClientPICSProductInfoRequest, reqHdr, req);
-		Apps::sendMsg(&afterDrop);
-		const auto afterDropReq = afterDrop.deserializeBody<CMsgClientPICSProductInfoRequest>();
-		afterDrop.free();
-		bool unhiddenAfterDrop = false;
-		for (const auto& a : afterDropReq.apps())
-			if (a.appid() == kUnspliced) unhiddenAfterDrop = true;
-		CHECK(staged44 && unhiddenAfterDrop,
-		      "dropping an uncommitted runtime splice leaves the app unhidden again");
+	// A live non-empty row is never overwritten by the local pair.
+	{
+		CMsgClientPICSProductInfoResponse response;
+		response.set_meta_data_only(false);
+		auto* app = response.add_apps();
+		app->set_appid(kApp);
+		app->set_change_number(99);
+		app->set_sha(std::string(20, 'z'));
+		app->set_buffer("live-buffer");
+		const auto answered = dispatchResponse(81, response);
+		const auto* entry = entryFor(answered, kApp);
+		CHECK(entry && entry->change_number() == 99 &&
+		          entry->sha() == std::string(20, 'z') &&
+		          entry->buffer() == "live-buffer",
+		      "a non-empty live response row is preserved");
+	}
+
+	// Runtime splice staging/commit still works alongside response serving and
+	// serving follows the refreshed pair after the splice.
+	{
+		const Pair pair12 = pairForApp(kRuntime, "5234567890", 12);
+		g_config.addedAppIds.set({kApp, kRuntime});
+		g_config.managedAppIds.set({kApp, kRuntime});
+		const bool spliced = AppInfoVdf::injectCachedApps(appinfo, {kRuntime}) == 1;
+		const auto staged = AppInfoVdf::heldEntry(kRuntime);
+		AppInfoVdf::commitLiveEntries({kRuntime});
+		const auto live = AppInfoVdf::heldEntry(kRuntime);
+		CHECK(spliced && staged && live && live->changeNumber == 12 &&
+		          live->sha == pair12.sha &&
+		          AppInfoVdf::hasSplicedEntry(kRuntime),
+		      "a runtime splice stages and commits the pair for the app");
+		const Pair pair13 = pairForApp(kRuntime, "5234567891", 13);
+		CMsgClientPICSProductInfoResponse response;
+		response.set_meta_data_only(true);
+		response.add_apps()->set_appid(kRuntime);
+		const auto answered = dispatchResponse(82, response);
+		const auto* entry = entryFor(answered, kRuntime);
+		CHECK(entry && entry->change_number() == 13 && entry->sha() == pair13.sha,
+		      "response serving follows the pair after a runtime splice refresh");
 	}
 
 	if (g_failures == 0) std::printf("\nall pics answer checks passed\n");

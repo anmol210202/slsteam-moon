@@ -48,6 +48,11 @@ MemHlp::CodeSegments MemHlp::CodeSegments::read()
 	CodeSegments code;
 	const static auto enumSegments = [](lm_segment_t* seg, lm_void_t* arg) -> lm_bool_t
 	{
+		auto* code = reinterpret_cast<CodeSegments*>(arg);
+		if((seg->prot & LM_PROT_R) != 0)
+		{
+			code->readable.push_back(*seg);
+		}
 		// Only executable code segments. LM_PROT_XR is the combined mask
 		// (X|R), so `& LM_PROT_XR` is true for ANY readable region — it would
 		// pull in rw-p/r--p DATA segments (heaps, glibc arenas) and scan them.
@@ -56,13 +61,13 @@ MemHlp::CodeSegments MemHlp::CodeSegments::read()
 		// SIGSEGV on some machines but not others. Require the execute bit.
 		if((seg->prot & LM_PROT_XR) == LM_PROT_XR)
 		{
-			reinterpret_cast<std::vector<lm_segment_t>*>(arg)->push_back(*seg);
+			code->segments.push_back(*seg);
 		}
 
 		return LM_TRUE;
 	};
 
-	LM_EnumSegments(enumSegments, &code.segments);
+	LM_EnumSegments(enumSegments, &code);
 	std::sort(code.segments.begin(), code.segments.end(),
 		[](const lm_segment_t& left, const lm_segment_t& right) { return left.base < right.base; });
 	return code;

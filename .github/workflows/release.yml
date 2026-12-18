@@ -50,8 +50,10 @@ jobs:
           make -j"$(nproc)" test-appdata-layout test-pattern-catalog test-pattern-cache \
             test-libraryremoval test-appinfostate test-pattern-refresh \
             test-catalog-trust test-local-catalog test-hook-placement \
-            test-owner-frame-wiring
+            test-owner-frame-wiring test-owner-frame-exceptions test-string-xref \
+            test-pics-answer test-pics test-synthmark
           bash scripts/test-autofix-release.sh
+          bash scripts/test-make-targets.sh
 
       - name: Build portable release
         run: |

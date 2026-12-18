@@ -335,6 +335,13 @@ bool memoizePublishedCachePairLocked(uint32_t appId);
 // usable depot content. The helper acquires the cross-process cache lock and
 // is the single safe entry point for direct buffer consumers.
 bool readValidatedCacheBuffer(uint32_t appId, std::string& buffer);
+
+// Same validation, plus the pair's persisted change number and SHA-1. Used by
+// the product-info response path to answer Steam's own refresh for an added
+// app with the exact entry we spliced at startup (Steam verifies the buffer
+// against the change/SHA it receives, so they must come from the same pair).
+bool readValidatedCachePair(uint32_t appId, std::string& buffer,
+                            uint32_t& changeNumber, std::string& sha);
 // The DLC appid the base app's validated pair assigns to `depotId`; 0 for base
 // or shared content and when there is no valid pair.
 uint32_t provisionedDlcAppIdForDepot(uint32_t baseAppId, uint32_t depotId);

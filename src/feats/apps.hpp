@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -24,12 +25,19 @@ namespace Apps
 	// Written by the config-store detour, read by the presence sender.
 	extern MTVariable<std::unordered_set<uint32_t>> privateApps;
 
+	// Pending license changes tracked across config reloads so that
+	// Apps::runIPCFrame can post AppLicensesChanged_t callbacks for them.
+	extern std::mutex pendingLicenseChangesMutex;
+	extern std::unordered_set<uint32_t> pendingLicenseChanges;
+
 	bool unlockApp(uint32_t appId, AppOwnershipInfo_t* info, const CSteamId& ownerId);
 	bool unlockApp(uint32_t appId, AppOwnershipInfo_t* info);
 
 	void buildDepotDependency(uint32_t appId, CUtlVector<DepotInfo_t>* depots, CUtlVector<DepotInfo_t>* sharedDepots);
 	bool checkAppOwnership(uint32_t appId, AppOwnershipInfo_t* info);
 	void getAppStateInfo(uint32_t appId, AppStateInfo_t* info);
+	void runIPCFrame();
+	void postAppLicensesChanged(const std::unordered_set<uint32_t>& apps);
 	void setLegacyCDKey(uint32_t appId, const char* currentKey = nullptr);
 	// The generated key for an app without a configured one: 4 * 4 A-Z/0-9.
 	std::string makeLegacyCDKey(uint32_t accountId, uint32_t appId);

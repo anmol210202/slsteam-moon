@@ -35,7 +35,9 @@ class CMsgClientPICSChangesSinceResponse;
 
 namespace PICS
 {
-	void recvProductInfoResponse(CMsgClientPICSProductInfoResponse* resp);
+	// Returns true when the response was rewritten and the caller must
+	// reserialize the packet body before Steam consumes it.
+	bool recvProductInfoResponse(CMsgClientPICSProductInfoResponse* resp);
 	// An answer that names no added app: only the repairs that wait for any
 	// product-info callback run.
 	void recvUnmanagedProductInfoResponse();
@@ -44,43 +46,66 @@ namespace PICS
 	void cleanShaderHitCaches(const std::unordered_set<uint32_t>& appIds);
 	void recvChangesSinceResponse(CMsgClientPICSChangesSinceResponse* resp);
 
-	// Apps the request hook hid from Steam's metadata request `jobId`. Their
-	// answer is given from the local pairs, or Steam asks for them again and
-	// again (answerHiddenApps).
-	void noteHiddenApps(std::uint64_t jobId, std::vector<std::uint32_t> appIds);
-	// The apps hidden from the request a response answers; each request's
-	// list is handed out once.
-	std::vector<std::uint32_t> takeHiddenApps(std::uint64_t jobId);
-	// Adds to `resp` the metadata Steam holds for each hidden app from our
-	// splice (AppInfoVdf::heldEntry): its change number and SHA-1, so Steam
-	// sees it as current. False when nothing was added.
-	bool answerHiddenApps(const std::vector<std::uint32_t>& appIds,
-	                      CMsgClientPICSProductInfoResponse& resp);
-
 	// Whether a serialized product-info answer names an app `isAdded`
-	// accepts, read from the wire without copying the app buffers. An answer
-	// that does not walk cleanly counts as naming one and gets the full parse.
+	// accepts (in its apps or unknown_appids), read from the wire without
+	// copying the app buffers. An answer that does not walk cleanly counts
+	// as naming one and gets the full parse.
 	template <typename IsAdded>
 	bool namesAddedApp(std::span<const std::uint8_t> message, IsAdded&& isAdded)
 	{
 		bool named = false;
+		const auto mentions = [&](std::uint64_t appId)
+		{
+			return appId > UINT32_MAX ||
+			       isAdded(static_cast<std::uint32_t>(appId));
+		};
 		const bool walked = ProtoWire::walk(message.data(), message.size(),
 			[&](const ProtoWire::Field& field)
 			{
+				if (named) return;
 				// CMsgClientPICSProductInfoResponse.apps = 1, AppInfo.appid = 1.
-				if (named || field.number != 1 || field.wireType != 2) return;
-				const std::uint8_t* app = message.data() + field.valueOff;
-				const bool appWalked = ProtoWire::walk(app, field.valueLen,
-					[&](const ProtoWire::Field& appField)
+				if (field.number == 1 && field.wireType == 2)
+				{
+					const std::uint8_t* app = message.data() + field.valueOff;
+					const bool appWalked = ProtoWire::walk(app, field.valueLen,
+						[&](const ProtoWire::Field& appField)
+						{
+							if (appField.number != 1 || appField.wireType != 0) return;
+							std::size_t at = appField.valueOff;
+							std::uint64_t appId = 0;
+							if (!ProtoWire::readVarint(app, field.valueLen, at, appId) ||
+								mentions(appId))
+								named = true;
+						});
+					named = named || !appWalked;
+					return;
+				}
+				// unknown_appids = 2, either unpacked varints or packed.
+				if (field.number == 2 && field.wireType == 0)
+				{
+					std::size_t at = field.valueOff;
+					std::uint64_t appId = 0;
+					if (!ProtoWire::readVarint(message.data(), message.size(), at, appId) ||
+						mentions(appId))
+						named = true;
+					return;
+				}
+				if (field.number == 2 && field.wireType == 2)
+				{
+					const std::uint8_t* values = message.data() + field.valueOff;
+					const std::size_t len = field.valueLen;
+					std::size_t at = 0;
+					while (at < len)
 					{
-						if (appField.number != 1 || appField.wireType != 0) return;
-						std::size_t at = appField.valueOff;
 						std::uint64_t appId = 0;
-						if (!ProtoWire::readVarint(app, field.valueLen, at, appId) ||
-							appId > UINT32_MAX || isAdded(static_cast<std::uint32_t>(appId)))
+						if (!ProtoWire::readVarint(values, len, at, appId) ||
+							mentions(appId))
+						{
 							named = true;
-					});
-				named = named || !appWalked;
+							break;
+						}
+					}
+				}
 			});
 		return named || !walked;
 	}

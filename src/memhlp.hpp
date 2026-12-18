@@ -153,6 +153,9 @@ namespace MemHlp
 	struct CodeSegments
 	{
 		std::vector<lm_segment_t> segments; // ascending base
+		// Readable segments of the process, captured by the same enumeration.
+		// RTTI/string-xref resolvers need module data segments, not only code.
+		std::vector<lm_segment_t> readable;
 
 		static CodeSegments read();
 		// The executable segment holding `address`, or nullptr.

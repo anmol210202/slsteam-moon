@@ -371,6 +371,11 @@ test-catalog-trust: $(objs) $(libs)
 		$(objs) $(libs) -Wl,--wrap=LM_EnumSegments -lpthread -ldl \
 		-o /tmp/test_catalog_trust
 	/tmp/test_catalog_trust
+test-string-xref: $(objs) $(libs)
+	$(CXX) -std=c++20 -D_GLIBCXX_USE_CXX11_ABI=0 \
+		-I include -isysteminclude tools/test_string_xref.cpp \
+		$(objs) $(libs) -lpthread -ldl -o /tmp/test_string_xref
+	/tmp/test_string_xref
 test-local-catalog: $(objs) $(libs)
 	$(CXX) -std=c++20 -D_GLIBCXX_USE_CXX11_ABI=0 \
 		-I include -isysteminclude tools/test_local_catalog.cpp \

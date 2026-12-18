@@ -144,6 +144,38 @@ int main()
 	          SynthMark::localAppInfoAuthority(false, true), true, true, false),
 	      "an authority miss on a not-yet-installed app is still strip-eligible");
 
+	// Runtime protection must never expire into a destructive empty response.
+	// The AppInfoState skip bit prevents the updater retry loop; protection now
+	// lives on the PICS response side: added apps are left in Steam's outgoing
+	// product-info request (stripping them starved the UpdatesJob), and empty
+	// responses are filled from the validated local pair.
+	std::ifstream appsSource("src/feats/apps.cpp");
+	const std::string appsText(
+		(std::istreambuf_iterator<char>(appsSource)),
+		std::istreambuf_iterator<char>());
+	CHECK(appsText.find("g_synthStripBudget") == std::string::npos,
+	      "runtime synthetic protection has no expiring strip budget");
+	CHECK(appsText.find("strip cap tripped") == std::string::npos,
+	      "runtime can never fall through to clobber after a cap event");
+	CHECK(appsText.find("Added apps are NOT stripped") != std::string::npos,
+	      "added apps remain in outgoing PICS requests");
+	CHECK(appsText.find("stripInstallEligible") == std::string::npos,
+	      "outgoing PICS request filtering moved to pics.cpp");
+	CHECK(appsText.find("permitSynthStrip") == std::string::npos,
+	      "outgoing PICS request filtering moved to pics.cpp");
+
+	std::ifstream picsSource("src/feats/pics.cpp");
+	const std::string picsText(
+		(std::istreambuf_iterator<char>(picsSource)),
+		std::istreambuf_iterator<char>());
+	CHECK(picsText.find("serveLocallyAuthoritativeApps") != std::string::npos,
+	      "PICS responses fill locally authoritative added apps from the local pair");
+	CHECK(picsText.find("readValidatedCachePair") != std::string::npos,
+	      "the local pair is read validated (change/SHA/buffer together)");
+	CHECK(picsText.find("AppInfoState::isAuthoritative(appId)") !=
+	          std::string::npos,
+	      "PICS changelists protect every locally authoritative appinfo");
+
 	// --- reversible orphan quarantine --------------------------------------
 
 	const fs::path quarantineDir = fs::path(dir + "_quarantine");

@@ -1,5 +1,9 @@
 #include "patterns.hpp"
 
+#if defined(__x86_64__)
+#include "rtti_vtable.hpp"
+#endif
+
 #include "globals.hpp"
 #include "memhlp.hpp"
 #include "pattern_catalog.hpp"
@@ -151,6 +155,17 @@ namespace
 			default: return "None";
 		}
 	}
+
+#if defined(__x86_64__)
+	// RTTI vtable-slot and string-xref locators carry no byte signature and
+	// are re-derived from the live module.  Catalogs and local caches cover
+	// only byte-resolvable locators.
+	bool hasByteSignature(const Pattern_t& pattern)
+	{
+		return pattern.vtableSlot < 0 && pattern.xrefStrings.empty()
+			&& !pattern.pattern.empty();
+	}
+#endif
 
 	const char* verifyExecutableTarget(
 		const lm_module_t& module,
@@ -449,6 +464,10 @@ namespace
 		{
 			if ((pattern->module == &g_modSteamUI) != steamUi)
 				continue;
+#if defined(__x86_64__)
+			if (!hasByteSignature(*pattern))
+				continue;
+#endif
 			result.push_back({
 				pattern->symbol,
 				!pattern->optional,
@@ -528,6 +547,10 @@ namespace
 		{
 			if ((pattern->module == &g_modSteamUI) != steamUi)
 				continue;
+#if defined(__x86_64__)
+			if (!hasByteSignature(*pattern))
+				continue;
+#endif
 			if (pattern->address == LM_ADDRESS_BAD || pattern->matchAddress == LM_ADDRESS_BAD)
 			{
 				if (!pattern->optional)
@@ -624,56 +647,126 @@ Pattern_t::Pattern_t(const char* name, const char* pattern,
 	Patterns::patterns().emplace_back(this);
 }
 
+#if defined(__x86_64__)
+// Build a read-only view of the loaded module and resolve the vtable slot.
+static lm_address_t resolveVtableLocator(const Pattern_t& pattern, const lm_module_t& module,
+                                         const MemHlp::CodeSegments& code)
+{
+	struct Context
+	{
+		RttiVtable::Image image;
+		lm_address_t begin;
+		lm_address_t end;
+	} context;
+	context.begin = module.base;
+	context.end = module.base + module.size;
+
+	for (const lm_segment_t& segment : code.readable)
+	{
+		if (segment.base < context.begin || segment.base >= context.end)
+			continue;
+		RttiVtable::Segment entry;
+		entry.va = segment.base;
+		entry.data = reinterpret_cast<const std::uint8_t*>(segment.base);
+		entry.size = segment.size;
+		entry.executable = (segment.prot & LM_PROT_X) != 0;
+		context.image.segments.push_back(entry);
+	}
+
+	context.image.base = module.base;
+	// la_objopen announces a module before it is relocated: read the pointers as
+	// they will be once the loader is done (see relativeRelocationsFromDynamic).
+	const auto relocations = RttiVtable::relativeRelocationsFromDynamic(context.image);
+	context.image.relocations = &relocations;
+
+	if (!pattern.xrefStrings.empty())
+	{
+		std::vector<std::string_view> texts(pattern.xrefStrings.begin(), pattern.xrefStrings.end());
+		const auto function = RttiVtable::functionReferencingAll(context.image, texts, pattern.preferMostCalled);
+		if (!function)
+		{
+			g_pLog->warn("String locator '%s' did not resolve to exactly one function\n", pattern.name.c_str());
+			return LM_ADDRESS_BAD;
+		}
+		return static_cast<lm_address_t>(*function);
+	}
+
+	const auto slot = RttiVtable::slotFunction(
+		context.image, pattern.rttiClass, pattern.rttiBase,
+		static_cast<unsigned>(pattern.vtableSlot));
+	if (!slot)
+	{
+		g_pLog->warn("RTTI locator '%s' (%s slot %d) did not resolve uniquely\n",
+		             pattern.name.c_str(), pattern.rttiClass.c_str(), pattern.vtableSlot);
+		return LM_ADDRESS_BAD;
+	}
+	return static_cast<lm_address_t>(RttiVtable::followAdjustorThunk(context.image, *slot));
+}
+#endif
+
 bool Pattern_t::find(const MemHlp::CodeSegments& code)
 {
 	lm_module_t& targetModule = module ? *module : g_modSteamClient;
 	matchAddress = LM_ADDRESS_BAD;
+#if defined(__x86_64__)
+	if (vtableSlot >= 0 || !xrefStrings.empty())
+	{
+		// RTTI and string locators carry no signature, so neither the signed
+		// catalog nor the local cache can vouch for them; they are re-derived
+		// from the module.
+		address = resolveVtableLocator(*this, targetModule, code);
+	}
+	else
+#endif
 	if (pattern.empty())
 	{
 		address = LM_ADDRESS_BAD;
 		return false;
 	}
-	lm_address_t cachedMatch = LM_ADDRESS_BAD;
-	if (const auto trusted = catalogAddress(*this, code, &cachedMatch))
-	{
-		address = *trusted;
-		matchAddress = cachedMatch;
-	}
 	else
 	{
-		const auto resolved = MemHlp::searchSignatureDetailed
-		(
-			name.c_str(), pattern.c_str(), targetModule, followMode,
-			prologue.empty() ? nullptr : prologue.data(), prologue.size(), &code
-		);
-		matchAddress = resolved.match;
-		address = resolved.target;
-
-		// The hooked address is usually NOT the matched one: Relative follows a
-		// call/jmp operand and PrologueUpwards walks backwards, so the derived
-		// address carries none of the scan's guarantees.  Prove it lands in this
-		// module's executable memory before anyone detours it.  The cache and
-		// catalog paths already do this on their own inputs; this closes the
-		// embedded resolver, which is the path every unknown client build takes.
-		if (address != LM_ADDRESS_BAD)
+		lm_address_t cachedMatch = LM_ADDRESS_BAD;
+		if (const auto trusted = catalogAddress(*this, code, &cachedMatch))
 		{
-			const bool inside = address >= targetModule.base
-			                 && address < targetModule.base + targetModule.size;
-			const bool executable = code.find(address) != nullptr;
-			if (!inside || !executable)
-			{
-				g_pLog->warn(
-					"Resolved target for '%s' is not executable module memory; "
-					"refusing to use it\n", name.c_str());
-				address = LM_ADDRESS_BAD;
-				matchAddress = LM_ADDRESS_BAD;
-			}
+			address = *trusted;
+			matchAddress = cachedMatch;
 		}
-		// The loaded local catalog lacked this locator (an optional one the
-		// writing boot did not resolve, or one added since): keep it for the
-		// next boot instead of scanning for it again.
-		LocalCatalogState& local = localStateFor(*this);
-		if (address != LM_ADDRESS_BAD && local.catalog) local.dirty = true;
+		else
+		{
+			const auto resolved = MemHlp::searchSignatureDetailed
+			(
+				name.c_str(), pattern.c_str(), targetModule, followMode,
+				prologue.empty() ? nullptr : prologue.data(), prologue.size(), &code
+			);
+			matchAddress = resolved.match;
+			address = resolved.target;
+
+			// The hooked address is usually NOT the matched one: Relative follows a
+			// call/jmp operand and PrologueUpwards walks backwards, so the derived
+			// address carries none of the scan's guarantees.  Prove it lands in this
+			// module's executable memory before anyone detours it.  The cache and
+			// catalog paths already do this on their own inputs; this closes the
+			// embedded resolver, which is the path every unknown client build takes.
+			if (address != LM_ADDRESS_BAD)
+			{
+				const bool inside = address >= targetModule.base
+				                 && address < targetModule.base + targetModule.size;
+				const bool executable = code.find(address) != nullptr;
+				if (!inside || !executable)
+				{
+					g_pLog->warn(
+						"Resolved target for '%s' is not executable module memory; "
+						"refusing to use it\n", name.c_str());
+					address = LM_ADDRESS_BAD;
+					matchAddress = LM_ADDRESS_BAD;
+				}
+			}
+			// The loaded local catalog lacked this locator (an optional one the
+			// writing boot did not resolve, or one added since): keep it for the
+			// next boot instead of scanning for it again.
+			LocalCatalogState& local = localStateFor(*this);
+			if (address != LM_ADDRESS_BAD && local.catalog) local.dirty = true;
+		}
 	}
 	const bool resolved = address != LM_ADDRESS_BAD;
 
@@ -754,6 +847,17 @@ bool Patterns::init()
 	SteamUI::GetAppByID.optional = true;
 	SteamUI::MarkAppChange.optional = true;
 	SteamUI::OwnershipFlagsReference.optional = true;
+
+#if defined(__x86_64__)
+	// Dec 2026 client: these two functions moved and their byte signatures no
+	// longer match. Resolve them by the strings their bodies load instead.
+	CUser::NotifyLicensesUpdated.pattern.clear();
+	CUser::NotifyLicensesUpdated.followMode = MemHlp::SigFollowMode::None;
+	CUser::NotifyLicensesUpdated.xrefStrings = { "17LicensesUpdated_t", "SendAppLicenseUpdates" };
+	SteamUI::MarkAppChange.pattern.clear();
+	SteamUI::MarkAppChange.followMode = MemHlp::SigFollowMode::None;
+	SteamUI::MarkAppChange.xrefStrings = { "CUpdateManager::MarkAppChange" };
+#endif
 
 	loadActiveCatalogs();
 

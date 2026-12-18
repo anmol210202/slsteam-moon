@@ -538,6 +538,10 @@ static uint32_t hkSteamEngine_ProcessIPCFrame(
 		try
 		{
 			FakeAppIds::runIPCFrame(true, interface);
+			if (interface == EIPCInterface::Apps)
+			{
+				Apps::runIPCFrame();
+			}
 			if (interface == EIPCInterface::Utils)
 			{
 				SLSAPI::runIPCFrame();

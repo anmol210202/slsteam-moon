@@ -114,8 +114,20 @@ int main()
 		      "answer scan: an added app is found");
 		CHECK(!PICS::namesAddedApp(answer, none),
 		      "answer scan: an answer for other games is skipped");
-		CHECK(!PICS::namesAddedApp(answer, [](std::uint32_t id) { return id == 30; }),
-		      "answer scan: unknown app ids are not answered apps");
+		CHECK(PICS::namesAddedApp(answer, [](std::uint32_t id) { return id == 30; }),
+		      "answer scan: added apps listed in unknown_appids need the parse");
+		CHECK(!PICS::namesAddedApp(answer, [](std::uint32_t id) { return id == 31; }),
+		      "answer scan: unrelated unknown_appids keep the skip path");
+		std::vector<std::uint8_t> packedUnknown;
+		std::vector<std::uint8_t> packedValues;
+		ProtoWire::putVarint(packedValues, 30);
+		ProtoWire::putVarint(packedValues, 31);
+		packedUnknown.push_back(0x12); // field 2, wire type 2 (packed)
+		ProtoWire::putVarint(packedUnknown, packedValues.size());
+		packedUnknown.insert(packedUnknown.end(), packedValues.begin(), packedValues.end());
+		CHECK(PICS::namesAddedApp(packedUnknown,
+		                          [](std::uint32_t id) { return id == 31; }),
+		      "answer scan: packed unknown_appids are scanned too");
 		auto cut = answer;
 		cut.pop_back();
 		CHECK(PICS::namesAddedApp(cut, none),

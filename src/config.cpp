@@ -345,6 +345,25 @@ static void onFileChange()
 		}
 	}
 
+	// Track newly added and removed apps so Apps::runIPCFrame can post
+	// AppLicensesChanged_t callbacks and request appinfo updates for them.
+	{
+		auto _newApps = g_config.newApps.get();
+		auto _removedApps = g_config.removedApps.get();
+		for (const uint32_t appId : after)
+		{
+			if (!before.contains(appId))
+				_newApps.emplace(appId);
+		}
+		for (const uint32_t appId : before)
+		{
+			if (!after.contains(appId))
+				_removedApps.emplace(appId);
+		}
+		g_config.newApps = _newApps;
+		g_config.removedApps = _removedApps;
+	}
+
 	// Steam-owned package and license work is serialized by OwnerWork.  Only
 	// the stplug-in/luaappids union enters this complete desired-state snapshot.
 	HotReload::publish(afterManaged);

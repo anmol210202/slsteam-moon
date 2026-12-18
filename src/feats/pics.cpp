@@ -428,9 +428,108 @@ void queueCallbackRepairs(const std::string& appinfoVdfPath,
 
 } // namespace
 
-void recvProductInfoResponse(CMsgClientPICSProductInfoResponse* resp)
+// Steam re-requests product info for every app we grant a license to (the
+// AppLicensesChanged_t callback posted for added apps).  For an app the
+// account does not own, the CM answer carries no buffer (unknown appid or
+// missing_token), so Steam's UpdatesJob keeps re-requesting it
+// ("apps still needs updates, run again") and the install planner — which
+// waits for that refresh before planning — never reaches content_log.
+//
+// Answer those entries with the validated pair we spliced into appinfo.vdf at
+// startup.  Change number, SHA-1 and buffer all come from the same pair, so
+// Steam's buffer integrity check matches what it already holds.  Metadata
+// refreshes need only change/SHA; full-data refreshes (the install path) also
+// get the buffer, so planning sees the depots Steam otherwise never receives.
+bool serveLocallyAuthoritativeApps(CMsgClientPICSProductInfoResponse* resp)
 {
-	if (!resp) return;
+	const auto added = g_config.addedAppIds.get();
+	if (added.empty()) return false;
+
+	bool mutated = false;
+	std::unordered_set<uint32_t> served;
+
+	const auto serve = [&](uint32_t appId,
+	                       CMsgClientPICSProductInfoResponse_AppInfo* app) {
+		if (!added.contains(appId)) return false;
+		std::string wire;
+		std::string sha;
+		uint32_t changeNumber = 0;
+		if (!AppInfoProvision::readValidatedCachePair(appId, wire, changeNumber,
+		                                              sha))
+		{
+			return false;
+		}
+		if (changeNumber == 0 || sha.size() != 20 || wire.empty()) return false;
+
+		app->set_change_number(changeNumber);
+		app->set_sha(sha);
+		app->set_missing_token(false);
+		app->set_only_public(false);
+		if (resp->meta_data_only())
+			app->clear_buffer();
+		else
+			app->set_buffer(wire);
+		served.insert(appId);
+		g_pLog->debug(
+		    "PICS: serving locally authoritative app=%u change=%u buffer=%zu "
+		    "(live response had none)\n",
+		    appId, changeNumber, resp->meta_data_only() ? 0 : wire.size());
+		return true;
+	};
+
+	for (int i = 0; i < resp->apps_size(); ++i)
+	{
+		auto* app = resp->mutable_apps(i);
+		if (app->buffer().size() != 0) continue;
+		if (serve(app->appid(), app)) mutated = true;
+	}
+
+	// Some clients report genuinely unowned apps as unknown_appids instead of
+	// an empty app entry.  Convert those we hold locally into a normal entry.
+	{
+		std::vector<uint32_t> retainedUnknown;
+		retainedUnknown.reserve(
+		    static_cast<std::size_t>(resp->unknown_appids_size()));
+		bool unknownChanged = false;
+		for (int i = 0; i < resp->unknown_appids_size(); ++i)
+		{
+			const uint32_t appId = resp->unknown_appids(i);
+			if (!added.contains(appId))
+			{
+				retainedUnknown.push_back(appId);
+				continue;
+			}
+			if (!served.contains(appId))
+			{
+				auto* app = resp->add_apps();
+				app->set_appid(appId);
+				if (!serve(appId, app))
+				{
+					resp->mutable_apps()->RemoveLast();
+					retainedUnknown.push_back(appId);
+					continue;
+				}
+			}
+			unknownChanged = true;
+		}
+		if (unknownChanged)
+		{
+			auto* unknown = resp->mutable_unknown_appids();
+			unknown->Clear();
+			for (const uint32_t appId : retainedUnknown)
+				unknown->Add(appId);
+			mutated = true;
+		}
+	}
+
+	return mutated;
+}
+
+bool recvProductInfoResponse(CMsgClientPICSProductInfoResponse* resp)
+{
+	if (!resp) return false;
+
+	const bool servedLocal = serveLocallyAuthoritativeApps(resp);
 
 	const auto managed = g_config.managedAppIds.get();
 	std::vector<uint32_t> responseAppIds;
@@ -535,75 +634,12 @@ void recvProductInfoResponse(CMsgClientPICSProductInfoResponse* resp)
 		plan.requests,
 		rawCacheWorkerAvailable ? rawCacheRepairs
 		                        : std::unordered_set<uint32_t>{}));
+	return servedLocal;
 }
 
 void recvUnmanagedProductInfoResponse()
 {
 	queueCallbackRepairs(AppInfoVdf::findExistingPath(), {});
-}
-
-namespace
-{
-// Metadata requests the send hook hid apps from. A request is answered within
-// seconds; the bound covers jobs that never get an answer.
-struct HiddenRequest
-{
-	std::uint64_t jobId = 0;
-	std::vector<std::uint32_t> appIds;
-	std::chrono::steady_clock::time_point sent;
-};
-std::mutex g_hiddenMu;
-std::deque<HiddenRequest> g_hidden;
-constexpr std::size_t kHiddenRequestCap = 64;
-constexpr auto kHiddenRequestLifetime = std::chrono::minutes(2);
-} // namespace
-
-void noteHiddenApps(std::uint64_t jobId, std::vector<std::uint32_t> appIds)
-{
-	if (appIds.empty()) return;
-	const auto now = std::chrono::steady_clock::now();
-	std::lock_guard<std::mutex> lock(g_hiddenMu);
-	while (!g_hidden.empty() && (g_hidden.size() >= kHiddenRequestCap ||
-	                             now - g_hidden.front().sent > kHiddenRequestLifetime))
-		g_hidden.pop_front();
-	g_hidden.push_back({jobId, std::move(appIds), now});
-}
-
-std::vector<std::uint32_t> takeHiddenApps(std::uint64_t jobId)
-{
-	std::lock_guard<std::mutex> lock(g_hiddenMu);
-	for (auto it = g_hidden.begin(); it != g_hidden.end(); ++it)
-	{
-		if (it->jobId != jobId) continue;
-		auto appIds = std::move(it->appIds);
-		g_hidden.erase(it);
-		return appIds;
-	}
-	return {};
-}
-
-bool answerHiddenApps(const std::vector<std::uint32_t>& appIds,
-                      CMsgClientPICSProductInfoResponse& resp)
-{
-	bool added = false;
-	for (const std::uint32_t appId : appIds)
-	{
-		const auto identity = AppInfoVdf::heldEntry(appId);
-		if (!identity || identity->sha.size() != 20) continue;
-		const auto& apps = resp.apps();
-		if (std::any_of(apps.begin(), apps.end(),
-		                [appId](const auto& app) { return app.appid() == appId; }))
-			continue;
-		auto* app = resp.add_apps();
-		app->set_appid(appId);
-		app->set_change_number(identity->changeNumber);
-		app->set_sha(identity->sha);
-		app->set_size(static_cast<std::uint32_t>(identity->size));
-		added = true;
-	}
-	if (added)
-		g_pLog->debugOnce("PICS: answering hidden apps from their local pairs\n");
-	return added;
 }
 
 void recvChangesSinceResponse(CMsgClientPICSChangesSinceResponse* resp)

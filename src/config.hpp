@@ -86,6 +86,12 @@ public:
 	// Managed apps plus installed compatibility entries used by ownership and
 	// package hooks. Compatibility entries never enter the provider chain.
 	MTVariable<std::unordered_set<uint32_t>> addedAppIds;
+	// Apps added to AdditionalApps since the last IPC frame — used to post
+	// AppLicensesChanged_t callbacks and request appinfo updates.
+	MTVariable<std::unordered_set<uint32_t>> newApps;
+	// Apps removed from AdditionalApps since the last IPC frame — used to
+	// post AppLicensesChanged_t callbacks.
+	MTVariable<std::unordered_set<uint32_t>> removedApps;
 	// Last observed on-disk installed set (appmanifest + content). Baseline for
 	// recovering a racy steamapps walk that transiently drops a still-installed
 	// compatibility app, so a scan artifact is not mistaken for an uninstall.
