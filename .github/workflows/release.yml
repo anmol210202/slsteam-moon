@@ -42,7 +42,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libcurl4-openssl-dev libssl-dev zip unzip
+            libcurl4-openssl-dev libssl-dev libluajit-5.1-dev \
+            pkg-config zip unzip
 
       - name: Build and test (host)
         run: |
