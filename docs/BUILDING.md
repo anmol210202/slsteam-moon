@@ -1,7 +1,7 @@
 # Building slsteam-moon
 
-slsteam-moon is a 32-bit shared library that hooks into Steam through
-`LD_AUDIT`. The build produces two artefacts:
+slsteam-moon is a 64-bit shared library that hooks into the x86_64 Steam
+client through `LD_AUDIT`. The build produces two artefacts:
 
 - `bin/SLSsteam.so` — main hook library, the only `LD_AUDIT` module
 - `bin/pattern-refresh` — native helper the wrapper runs before Steam to
@@ -17,7 +17,7 @@ slsteam-moon is a 32-bit shared library that hooks into Steam through
 | Produce the release zip               | `scripts/release.sh --version X.Y-lumen` |
 | Install onto your own Steam           | `make install`                   |
 
-[rel]: https://github.com/swwayps/slsteam-moon/releases/latest
+[rel]: https://github.com/anmol210202/slsteam-moon/releases/latest
 
 `make` on its own is equivalent to `scripts/build.sh --host`.
 
@@ -88,10 +88,11 @@ slsteam-moon-<ver>/
   tools/steamstub-bypass/
   tools/steamless-bin/
 ```
-Upload both files to the GitHub release with `gh`:
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds,
+packages, and publishes both files to the GitHub release. To upload manually:
 ```
-gh release upload vX.Y dist/slsteam-moon-linux-X.Y-lumen.zip \
-    dist/slsteam-moon-linux-X.Y-lumen.zip.sha256 --clobber
+gh release upload vX.Y.Z dist/slsteam-moon-linux-X.Y.Z-lumen.zip \
+    dist/slsteam-moon-linux-X.Y.Z-lumen.zip.sha256 --clobber
 ```
 ## Verifying a build
 
@@ -114,10 +115,9 @@ ldd bin/SLSsteam.so
 
 ## Troubleshooting
 
-**`wrong ELF class: ELFCLASS32`** — you're trying to inject into a
-64-bit Steam process. The Steam Linux client runs both `steam`
-(launcher, 64-bit) and `ubuntu12_32/steam` (real client, 32-bit).
-slsteam-moon only hooks the 32-bit client; `setup.sh` handles this.
+**`wrong ELF class: ELFCLASS32`** — the library was loaded into a 32-bit
+process. This branch targets the x86_64 Steam client (`steamrt64/`), not
+legacy 32-bit Steam.
 
 **`GLIBC_X.YZ not found` at Steam launch** — the binary was built on a
 newer system than the user's. Rebuild with `scripts/build.sh --portable`,

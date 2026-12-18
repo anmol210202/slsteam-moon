@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (must already exist on origin)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve tag
+        id: tag
+        env:
+          TAG_INPUT: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          tag="$TAG_INPUT"
+          case "$tag" in
+            v[0-9]*) ;;
+            *) echo "invalid release tag: $tag" >&2; exit 2 ;;
+          esac
+          version="${tag#v}"
+          printf 'tag=%s\nversion=%s\n' "$tag" "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libcurl4-openssl-dev libssl-dev zip unzip
+
+      - name: Build and test (host)
+        run: |
+          make -j"$(nproc)" test-appdata-layout test-pattern-catalog test-pattern-cache \
+            test-libraryremoval test-appinfostate test-pattern-refresh \
+            test-catalog-trust test-local-catalog test-hook-placement \
+            test-owner-frame-wiring
+          bash scripts/test-autofix-release.sh
+
+      - name: Build portable release
+        run: |
+          scripts/release.sh --version "${{ steps.tag.outputs.version }}-lumen"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          zip="dist/slsteam-moon-linux-${VERSION}-lumen.zip"
+          sha="${zip}.sha256"
+          test -s "$zip"
+          test -s "$sha"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$zip" "$sha" --clobber
+          else
+            gh release create "$TAG" "$zip" "$sha" \
+              --title "$TAG" \
+              --generate-notes
+          fi

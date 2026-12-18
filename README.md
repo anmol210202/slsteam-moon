@@ -1,11 +1,23 @@
 # slsteam-moon
 
-A fork of [SLSsteam](https://github.com/AceSLS/SLSsteam) with extra
+Community-maintained fork of
+[swwayps/slsteam-moon](https://github.com/swwayps/slsteam-moon) carrying the
+December 2026 Steam Linux client compatibility fix (updated x86_64 pattern
+locators and model-validated catalog support).
+
+It is itself a fork of [SLSsteam](https://github.com/AceSLS/SLSsteam) with extra
 protocol handlers, SteamStub support, and a Lua manifest importer.
 
 For the recommended installation method, see
-[swwayps/luatools-moon](https://github.com/swwayps/luatools-moon).
+[anmol210202/luatools-moon](https://github.com/anmol210202/luatools-moon).
 For building, see [`docs/BUILDING.md`](docs/BUILDING.md).
+
+> **Dec 2026 fix:** updates the required `CUser::CheckAppOwnership` and
+> `CUser::PostCallback` patterns, fixes the drifted optional locators and
+> decoder offsets, and accepts signed target-only `model-validated` entries
+> from the published `steam-monitor` catalogs. `NotifyLicensesUpdated` and
+> `MarkAppChange` stay unresolved because they need StringXref resolution that
+> this branch does not implement; those optional features degrade safely.
 
 ## Credits
 
@@ -30,4 +42,7 @@ Reference material:
 
 ## Support
 
-Open an issue: https://github.com/swwayps/slsteam-moon/issues
+Open an issue in this fork:
+https://github.com/anmol210202/slsteam-moon/issues
+
+Upstream project: https://github.com/swwayps/slsteam-moon

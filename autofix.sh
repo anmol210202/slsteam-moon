@@ -18,14 +18,16 @@
 # ============================================================================
 set -u
 
-REPO="swwayps/slsteam-moon"
+REPO="anmol210202/slsteam-moon"
 # Asset name matcher. jq's test() sees the parsed .name (no surrounding quotes),
 # so it uses '.*'; the grep fallback scans raw JSON, so it uses '[^"]*' to avoid
 # crossing a quote. Both use '[.]' for a literal dot (a bare '\.' is not a valid
 # jq string escape and a raw '"' inside a jq "..." string breaks the parse).
 ASSET_RE_JQ='^slsteam-moon-linux-.*-lumen[.]zip$'
 ASSET_RE_GREP='slsteam-moon-linux-[^"]*-lumen[.]zip"'
-MIRROR_MANIFEST="https://cdn.jsdelivr.net/gh/swwayps/jsdelivr@main/manifest.json"
+# Fork releases are served directly from GitHub. The upstream jsDelivr
+# manifest is intentionally not used as a fallback: it only indexes upstream
+# builds and would install the wrong (unpatched) backend.
 SLSDIR="$HOME/.local/share/SLSsteam"
 WRAPPER="$SLSDIR/path/steam"
 
@@ -125,21 +127,15 @@ RELEASES_JSON="$(curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 \
 	-H 'Accept: application/vnd.github+json' "$API" 2>/dev/null || true)"
 URL="$(resolve_github_asset "$RELEASES_JSON" 2>/dev/null || true)"
 
-MIRROR_JSON="$(curl -fsSL --connect-timeout 15 --retry 3 --retry-delay 2 \
-	-H 'Accept: application/json' "$MIRROR_MANIFEST" 2>/dev/null || true)"
-MIRROR_ENTRY="$(resolve_mirror_entry "$MIRROR_JSON" 2>/dev/null || true)"
-IFS=$'\t' read -r MIRROR_URL MIRROR_SHA <<< "$MIRROR_ENTRY"
-if ! valid_mirror_entry "${MIRROR_URL:-}" "${MIRROR_SHA:-}"; then
-	MIRROR_URL=""
-	MIRROR_SHA=""
-fi
+MIRROR_URL=""
+MIRROR_SHA=""
 
 EXPECTED_SHA=""
 if [ -z "${URL:-}" ] && [ -n "$MIRROR_URL" ]; then
 	URL="$MIRROR_URL"
 	EXPECTED_SHA="$MIRROR_SHA"
 fi
-[ -n "${URL:-}" ] || die "Could not reach GitHub or the jsDelivr release mirror."
+[ -n "${URL:-}" ] || die "Could not reach GitHub to find a release asset."
 ok "Found: $URL"
 
 # ── 2. download + extract ───────────────────────────────────────────────────
@@ -150,7 +146,7 @@ ZIP="$TMP/slsteam-moon.zip"
 info "Downloading"
 if ! curl -fL --connect-timeout 15 --retry 3 --retry-delay 2 "$URL" -o "$ZIP"; then
 	if [ -z "$MIRROR_URL" ] || [ "$URL" = "$MIRROR_URL" ]; then
-		die "Download failed on GitHub and the jsDelivr mirror."
+		die "Download failed on GitHub."
 	fi
 	warn "GitHub download failed; trying jsDelivr"
 	rm -f "$ZIP"
