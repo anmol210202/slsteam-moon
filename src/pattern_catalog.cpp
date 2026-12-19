@@ -214,11 +214,13 @@ namespace
 PatternCatalog::Catalog::Catalog(
 	std::string component,
 	std::uint64_t revision,
-	std::vector<Locator> locators
+	std::vector<Locator> locators,
+	std::string source
 )
 	: component_(std::move(component)),
 	  revision_(revision),
-	  locators_(std::move(locators))
+	  locators_(std::move(locators)),
+	  source_(std::move(source))
 {
 }
 
@@ -257,15 +259,7 @@ bool PatternCatalog::Catalog::validatePolicy(
 		// catalog names the executable target directly and does not use the
 		// signature/follow metadata, so compiled signature drift does not
 		// invalidate it; the required flag and symbol still must match.
-		const bool targetOnly = !locator.matchRva.has_value();
-		if (targetOnly)
-		{
-			if (locator.resolver != "model-validated")
-				return false;
-			continue;
-		}
-		if (found->signature != locator.signature ||
-			found->followMode != locator.followMode)
+		if (!locator.matchRva.has_value() && locator.resolver != "model-validated")
 			return false;
 	}
 	for (const auto& item : compiled)
@@ -390,5 +384,5 @@ std::optional<PatternCatalog::Catalog> PatternCatalog::parseCanonical(
 	}
 	if (locators.empty())
 		return reject("metadata has no locators");
-	return Catalog(*component, *revision, std::move(locators));
+	return Catalog(*component, *revision, std::move(locators), *source);
 }

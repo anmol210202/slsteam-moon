@@ -768,11 +768,10 @@ void Apps::parseProductInfoFromResponse(CMsgClientPICSProductInfoResponse* msg)
 
 	for (int i = 0; i < msg->unknown_appids_size(); ++i)
 	{
-		const uint32_t appId = msg->unknown_appids(i);
-		if (pendingLicenseChanges.erase(appId) != 0)
-		{
-			changed.emplace(appId);
-		}
+		// Unknown appids carry no product info: retire the pending request
+		// without posting AppLicensesChanged_t (matches AceSLS). Locally
+		// authoritative rows were converted to apps before this parse.
+		pendingLicenseChanges.erase(msg->unknown_appids(i));
 	}
 
 	postAppLicensesChanged(changed);

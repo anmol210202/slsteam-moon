@@ -538,14 +538,10 @@ static uint32_t hkSteamEngine_ProcessIPCFrame(
 		try
 		{
 			FakeAppIds::runIPCFrame(true, interface);
-			if (interface == EIPCInterface::Apps)
-			{
-				Apps::runIPCFrame();
-			}
-			if (interface == EIPCInterface::Utils)
-			{
-				SLSAPI::runIPCFrame();
-			}
+			// Owner-frame work runs on every interface completion, like
+			// AceSLS: added apps must not wait for a later Apps frame.
+			Apps::runIPCFrame();
+			SLSAPI::runIPCFrame();
 		}
 		catch (...)
 		{

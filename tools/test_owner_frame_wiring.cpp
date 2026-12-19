@@ -40,6 +40,10 @@ int main()
 	       "no IClient*::RunIPCFrame dispatcher detour remains");
 	expect(runInterface.find("Hooks::placeVFTHooks();") != npos,
 	       "interface vtable hooks are placed from the IPC frame");
+	expect(runInterface.find("Apps::runIPCFrame();") != npos &&
+	           runInterface.find("SLSAPI::runIPCFrame();") != npos &&
+	           runInterface.find("EIPCInterface::Apps") == npos,
+	       "ownership and API frame work runs on every RunInterface completion");
 	const auto latch = runInterface.find("OwnerWork::latchOwnerThread();");
 	expect(latch != npos && runInterface.rfind("interface == EIPCInterface::Utils", latch) != npos,
 	       "IClientUtils calls latch the owner thread");
