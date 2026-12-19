@@ -747,6 +747,37 @@ void Apps::sendMsg(CNetPacket *pkt)
 	}
 }
 
+void Apps::parseProductInfoFromResponse(CMsgClientPICSProductInfoResponse* msg)
+{
+	if (!msg)
+	{
+		return;
+	}
+
+	const std::lock_guard<std::mutex> pendingLicensesLock(pendingLicenseChangesMutex);
+
+	std::unordered_set<uint32_t> changed;
+	for (int i = 0; i < msg->apps_size(); ++i)
+	{
+		const uint32_t appId = msg->apps(i).appid();
+		if (pendingLicenseChanges.erase(appId) != 0)
+		{
+			changed.emplace(appId);
+		}
+	}
+
+	for (int i = 0; i < msg->unknown_appids_size(); ++i)
+	{
+		const uint32_t appId = msg->unknown_appids(i);
+		if (pendingLicenseChanges.erase(appId) != 0)
+		{
+			changed.emplace(appId);
+		}
+	}
+
+	postAppLicensesChanged(changed);
+}
+
 void Apps::postAppLicensesChanged(const std::unordered_set<uint32_t>& apps)
 {
 	if (apps.empty())
@@ -761,28 +792,38 @@ void Apps::postAppLicensesChanged(const std::unordered_set<uint32_t>& apps)
 	}
 
 	AppLicensesChanged_t cb {};
-	constexpr uint32_t maxPer = AppLicensesChanged_t::MAX_APPS_PER_CALLBACK;
-	const uint32_t totalApps = static_cast<uint32_t>(apps.size());
-	const uint32_t totalPackets = (totalApps + maxPer - 1) / maxPer;
+	unsigned int totalPackets =
+	    static_cast<unsigned int>(apps.size() / AppLicensesChanged_t::MAX_APPS_PER_CALLBACK);
 
-	uint32_t idx = 0;
-	uint32_t packet = 0;
+	unsigned int i = 0;
 	for (const auto appId : apps)
 	{
+		const unsigned int idx = i % AppLicensesChanged_t::MAX_APPS_PER_CALLBACK;
+
 		cb.apps[idx] = appId;
-		cb.count = static_cast<int>(idx + 1);
+		cb.count = idx + 1;
 		cb.appsAdded |= (1ull << idx);
-		cb.remainingPackets = static_cast<int>(totalPackets);
+		cb.remainingPackets = totalPackets;
 
-		++idx;
+		g_pLog->debug(
+			"AppLicensesChanged_t.apps[%u] -> %u (i -> %u, packets left -> %u, appsAdded %llu)\n",
+			idx, cb.apps[idx], i,
+			static_cast<unsigned int>(cb.remainingPackets),
+			static_cast<unsigned long long>(cb.appsAdded));
 
-		if (idx >= maxPer || packet + 1 >= totalApps)
+		if (idx + 1 >= AppLicensesChanged_t::MAX_APPS_PER_CALLBACK)
 		{
 			user->postCallback(ECallbackType::AppLicensesChanged_t, &cb, sizeof(cb));
-			cb = AppLicensesChanged_t{};
-			idx = 0;
+			--totalPackets;
+			cb = AppLicensesChanged_t {};
 		}
-		++packet;
+
+		++i;
+	}
+
+	if (cb.count != 0)
+	{
+		user->postCallback(ECallbackType::AppLicensesChanged_t, &cb, sizeof(cb));
 	}
 }
 

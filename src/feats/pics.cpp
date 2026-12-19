@@ -531,6 +531,12 @@ bool recvProductInfoResponse(CMsgClientPICSProductInfoResponse* resp)
 
 	const bool servedLocal = serveLocallyAuthoritativeApps(resp);
 
+	// Added apps become pending in Apps::runIPCFrame when we ask Steam to
+	// refresh their product info. Once that response reaches us, notify
+	// SteamUI through AppLicensesChanged_t so it re-scans ownership and
+	// stops rendering the games as not owned / purchasable.
+	Apps::parseProductInfoFromResponse(resp);
+
 	const auto managed = g_config.managedAppIds.get();
 	std::vector<uint32_t> responseAppIds;
 	responseAppIds.reserve(static_cast<std::size_t>(resp->apps_size()));

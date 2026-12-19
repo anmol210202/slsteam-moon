@@ -12,6 +12,7 @@
 
 class CNetPacket;
 class CSteamId;
+class CMsgClientPICSProductInfoResponse;
 
 template<typename T> class CUtlVector;
 
@@ -38,6 +39,10 @@ namespace Apps
 	void getAppStateInfo(uint32_t appId, AppStateInfo_t* info);
 	void runIPCFrame();
 	void postAppLicensesChanged(const std::unordered_set<uint32_t>& apps);
+	// Called when a PICS product-info response arrives: any added apps that
+	// were awaiting their refresh get an AppLicensesChanged_t callback so
+	// SteamUI re-runs its ownership/library scan.
+	void parseProductInfoFromResponse(CMsgClientPICSProductInfoResponse* msg);
 	void setLegacyCDKey(uint32_t appId, const char* currentKey = nullptr);
 	// The generated key for an app without a configured one: 4 * 4 A-Z/0-9.
 	std::string makeLegacyCDKey(uint32_t accountId, uint32_t appId);

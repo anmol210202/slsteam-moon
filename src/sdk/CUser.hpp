@@ -2,6 +2,7 @@
 
 #include "types.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 
@@ -12,7 +13,7 @@ class IClientUser;
 enum class ECallbackType : uint32_t
 {
 	LicensesUpdate_t = 0x7d,
-	AppLicensesChanged_t = 0x7e,
+	AppLicensesChanged_t = 0xf90be,
 	LegacyCDKeyReceived_t = 0xf906e,
 	AppOwnershipTicketReceived_t = 0xf907c
 };
@@ -23,16 +24,29 @@ SDK_Struct AppOwnershipTicketReceived_t
 	uint32_t appId;
 };
 
-// Posted by Apps::runIPCFrame for apps added to AdditionalApps so Steam's
+// Posted by Apps::parseProductInfoFromResponse after Steam receives the
+// requested product info for apps added to AdditionalApps, so Steam's
 // ownership/library layer re-scans them and shows them as purchased.
+// Layout matches AceSLS's verified AppLicensesChanged_t (0x118 bytes).
 SDK_Struct AppLicensesChanged_t
 {
-	static constexpr uint32_t MAX_APPS_PER_CALLBACK = 16;
-	uint32_t apps[MAX_APPS_PER_CALLBACK];
-	int count;
-	uint64_t appsAdded;
-	int remainingPackets;
-};
+	static constexpr uint32_t MAX_APPS_PER_CALLBACK = 0x40;
+
+	bool reloadAll;							//0x0
+	bool firstLoad;							//0x1
+	uint8_t __pad_0x2[0x2];					//0x2
+	uint32_t remainingPackets;				//0x4
+	uint32_t count;							//0x8
+	AppId_t apps[MAX_APPS_PER_CALLBACK];	//0xC
+	uint8_t __pad0x10C[0x4];				//0x10C
+	uint64_t appsAdded;						//0x110
+}; //0x118
+
+static_assert(sizeof(AppLicensesChanged_t) == 0x118,
+              "AppLicensesChanged_t must match Steam's callback payload size");
+static_assert(offsetof(AppLicensesChanged_t, apps) == 0xC &&
+              offsetof(AppLicensesChanged_t, appsAdded) == 0x110,
+              "AppLicensesChanged_t field layout drifted");
 
 SDK_Struct LegacyCDKeyRegistered_t
 {
